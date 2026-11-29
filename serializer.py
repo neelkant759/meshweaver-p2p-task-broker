@@ -184,15 +184,19 @@ def serialize_result(
     *,
     status: str = "ok",
     task_id: Optional[str] = None,
+    error_type: Optional[str] = None,
+    retryable: bool = False,
 ) -> bytes:
     """
     Serialize an execution result or error string for transmission back to the caller.
 
     Args:
-        value:   Return value from the executed function (any picklable object),
-                 or an error description string when status == 'error'.
-        status:  'ok' for a successful result, 'error' for a failure description.
-        task_id: Unique task identifier to correlate this response with the caller's request.
+        value:      Return value from the executed function (any picklable object),
+                    or an error description string when status == 'error'.
+        status:     'ok' for a successful result, 'error' for a failure description.
+        task_id:    Unique task identifier to correlate this response with the caller's request.
+        error_type: Optional string classification of the exception class (e.g. 'ValueError').
+        retryable:  Whether this error is classified as transient / retryable (default False).
 
     Returns:
         bytes: Magic-prefixed serialized result payload.
@@ -202,6 +206,7 @@ def serialize_result(
 
     Example:
         >>> payload = serialize_result(30, status="ok", task_id="task_123")
+        >>> err_payload = serialize_result("err", status="error", error_type="ValueError", retryable=False)
     """
     if status not in ("ok", "error"):
         raise ValueError(f"status must be 'ok' or 'error', got {status!r}.")
@@ -212,6 +217,8 @@ def serialize_result(
             "status": status,
             "value": pickle.dumps(value),
             "task_id": task_id,
+            "error_type": error_type,
+            "retryable": retryable,
         }
         raw: bytes = pickle.dumps(result_dict)
     except Exception as exc:
@@ -223,19 +230,25 @@ def serialize_result(
 def deserialize_result(
     payload: bytes,
     with_task_id: bool = False,
+    with_metadata: bool = False,
 ) -> Tuple:
     """
     Reconstruct an execution result from a received byte payload.
 
     Args:
-        payload:      Raw bytes received from the UDP socket.
-        with_task_id: When True, returns a 3-tuple (status, value, task_id).
-                      When False (default), returns a 2-tuple (status, value)
-                      for complete backward compatibility.
+        payload:       Raw bytes received from the UDP socket.
+        with_task_id:  When True, returns a 3-tuple (status, value, task_id).
+        with_metadata: When True, returns a 5-tuple
+                       (status, value, task_id, retryable, error_type).
+                       Takes precedence over with_task_id.
+                       When both are False (default), returns a 2-tuple (status, value)
+                       for complete backward compatibility.
 
     Returns:
-        Tuple of (status: str, value: Any) if with_task_id is False,
-        or Tuple of (status: str, value: Any, task_id: Optional[str]) if with_task_id is True.
+        Tuple of (status: str, value: Any) if with_task_id and with_metadata are False,
+        or Tuple of (status: str, value: Any, task_id: Optional[str]) if with_task_id is True,
+        or Tuple of (status: str, value: Any, task_id: Optional[str], retryable: bool, error_type: Optional[str])
+        if with_metadata is True.
 
     Raises:
         ValueError:   If the payload is not a valid MeshWeaver result envelope.
@@ -244,6 +257,7 @@ def deserialize_result(
     Example:
         >>> status, result = deserialize_result(payload)
         >>> status, result, task_id = deserialize_result(payload, with_task_id=True)
+        >>> status, result, task_id, retryable, err_type = deserialize_result(payload, with_metadata=True)
     """
     if not isinstance(payload, (bytes, bytearray)):
         raise ValueError(f"Expected bytes payload, got {type(payload).__name__!r}.")
@@ -275,6 +289,11 @@ def deserialize_result(
         raise RuntimeError(f"Failed to deserialize result value: {exc}") from exc
 
     task_id: Optional[str] = result_dict.get("task_id")
+    retryable: bool = bool(result_dict.get("retryable", False))
+    error_type: Optional[str] = result_dict.get("error_type", None)
+
+    if with_metadata:
+        return status, value, task_id, retryable, error_type
     if with_task_id:
         return status, value, task_id
     return status, value

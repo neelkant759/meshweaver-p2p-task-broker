@@ -51,6 +51,38 @@ def faulty_task(err_msg: str) -> None:
     raise RuntimeError(err_msg)
 
 
+def zero_division_task() -> float:
+    global _exec_count
+    _exec_count += 1
+    return 1 / 0
+
+
+def value_error_task() -> None:
+    global _exec_count
+    _exec_count += 1
+    raise ValueError("Invalid configuration parameter")
+
+
+class CustomDeterministicError(Exception):
+    pass
+
+
+def unknown_custom_error_task() -> None:
+    global _exec_count
+    _exec_count += 1
+    raise CustomDeterministicError("Business domain validation failure")
+
+
+class CustomTransientError(Exception):
+    retryable = True
+
+
+def transient_custom_error_task() -> None:
+    global _exec_count
+    _exec_count += 1
+    raise CustomTransientError("Temporary socket timeout or lock contention")
+
+
 class TestRouterRetryAndReassignment(unittest.IsolatedAsyncioTestCase):
     """
     Integration tests verifying TaskRouter's automatic retry and reassignment
@@ -275,8 +307,8 @@ class TestRouterRetryAndReassignment(unittest.IsolatedAsyncioTestCase):
 
     async def test_remote_execution_error_with_retry_enabled(self):
         """
-        Scenario 8: When retry_on_remote_error=True and Worker A returns an error status,
-        the task is reassigned to Worker B.
+        Scenario 8: When retry_on_remote_error='all' (legacy mode) and Worker A returns an error status,
+        the task is unconditionally reassigned to Worker B.
         """
         # Worker A will execute and fail
         port_a, id_a, _ = await self._start_worker_server()
@@ -286,8 +318,8 @@ class TestRouterRetryAndReassignment(unittest.IsolatedAsyncioTestCase):
         port_b, id_b, _ = await self._start_worker_server()
         self._register_telemetry(id_b, port_b, cpu=10.0)
 
-        # Counter will record both attempts
-        router = TaskRouter(self.gossip_local, max_retries=1, retry_on_remote_error=True)
+        # Counter will record both attempts in explicit 'all' mode
+        router = TaskRouter(self.gossip_local, max_retries=1, retry_on_remote_error="all")
 
         with self.assertRaises(RuntimeError):
             # Both workers fail because the function itself throws
@@ -295,6 +327,184 @@ class TestRouterRetryAndReassignment(unittest.IsolatedAsyncioTestCase):
 
         # Both workers were tried (initial + 1 retry)
         self.assertEqual(_exec_count, 2)
+
+    async def test_deterministic_zero_division_not_retried_by_default(self):
+        """ZeroDivisionError returns immediately on first worker without retrying."""
+        port_a, id_a, _ = await self._start_worker_server()
+        self._register_telemetry(id_a, port_a, cpu=5.0)
+
+        port_b, id_b, _ = await self._start_worker_server()
+        self._register_telemetry(id_b, port_b, cpu=10.0)
+
+        router = TaskRouter(self.gossip_local, max_retries=1)
+        resp = await router.dispatch_task(zero_division_task)
+
+        self.assertEqual(resp.status, "error")
+        self.assertEqual(_exec_count, 1)
+        self.assertEqual(resp.attempts, 1)
+        self.assertEqual(resp.retries, 0)
+        self.assertIn("ZeroDivisionError: division by zero", str(resp.result))
+        self.assertEqual(resp.executed_by, f"127.0.0.1:{port_a}")
+
+    async def test_deterministic_value_error_not_retried_by_default(self):
+        """ValueError returns immediately on first worker without retrying."""
+        port_a, id_a, _ = await self._start_worker_server()
+        self._register_telemetry(id_a, port_a, cpu=5.0)
+
+        port_b, id_b, _ = await self._start_worker_server()
+        self._register_telemetry(id_b, port_b, cpu=10.0)
+
+        router = TaskRouter(self.gossip_local, max_retries=1)
+        resp = await router.dispatch_task(value_error_task)
+
+        self.assertEqual(resp.status, "error")
+        self.assertEqual(_exec_count, 1)
+        self.assertEqual(resp.attempts, 1)
+        self.assertIn("ValueError", str(resp.result))
+
+    async def test_runtime_error_from_user_code_not_retried_by_default(self):
+        """RuntimeError originating inside user function is treated as application error and not retried."""
+        port_a, id_a, _ = await self._start_worker_server()
+        self._register_telemetry(id_a, port_a, cpu=5.0)
+
+        port_b, id_b, _ = await self._start_worker_server()
+        self._register_telemetry(id_b, port_b, cpu=10.0)
+
+        router = TaskRouter(self.gossip_local, max_retries=1)
+        resp = await router.dispatch_task(faulty_task, args=("User code runtime error",))
+
+        self.assertEqual(resp.status, "error")
+        self.assertEqual(_exec_count, 1)
+        self.assertEqual(resp.attempts, 1)
+        self.assertIn("RuntimeError: User code runtime error", str(resp.result))
+
+    async def test_unknown_custom_exception_not_retried_by_default(self):
+        """Custom exception without retryable flag is non-retryable by default."""
+        port_a, id_a, _ = await self._start_worker_server()
+        self._register_telemetry(id_a, port_a, cpu=5.0)
+
+        port_b, id_b, _ = await self._start_worker_server()
+        self._register_telemetry(id_b, port_b, cpu=10.0)
+
+        router = TaskRouter(self.gossip_local, max_retries=1)
+        resp = await router.dispatch_task(unknown_custom_error_task)
+
+        self.assertEqual(resp.status, "error")
+        self.assertEqual(_exec_count, 1)
+        self.assertEqual(resp.attempts, 1)
+        self.assertIn("CustomDeterministicError", str(resp.result))
+
+    async def test_retry_on_remote_error_true_retries_only_explicit_retryable(self):
+        """retry_on_remote_error=True retries only when retryable=True; deterministic errors fail fast."""
+        port_a, id_a, _ = await self._start_worker_server()
+        self._register_telemetry(id_a, port_a, cpu=5.0)
+
+        port_b, id_b, _ = await self._start_worker_server()
+        self._register_telemetry(id_b, port_b, cpu=10.0)
+
+        router = TaskRouter(self.gossip_local, max_retries=1, retry_on_remote_error=True)
+
+        # Part 1: Deterministic error does NOT retry
+        resp = await router.dispatch_task(zero_division_task)
+        self.assertEqual(resp.status, "error")
+        self.assertEqual(_exec_count, 1)
+        self.assertEqual(resp.attempts, 1)
+
+        # Part 2: Explicitly retryable error DOES trigger reassignment to Worker B
+        reset_exec_counter()
+        with self.assertRaises(RuntimeError):
+            await router.dispatch_task(transient_custom_error_task)
+        self.assertEqual(_exec_count, 2)
+
+    async def test_retry_on_remote_error_string_retryable_same_as_true(self):
+        """retry_on_remote_error='retryable' behaves identically to True."""
+        port_a, id_a, _ = await self._start_worker_server()
+        self._register_telemetry(id_a, port_a, cpu=5.0)
+
+        port_b, id_b, _ = await self._start_worker_server()
+        self._register_telemetry(id_b, port_b, cpu=10.0)
+
+        router = TaskRouter(self.gossip_local, max_retries=1, retry_on_remote_error="retryable")
+        with self.assertRaises(RuntimeError):
+            await router.dispatch_task(transient_custom_error_task)
+        self.assertEqual(_exec_count, 2)
+
+    async def test_retry_on_remote_error_false_disables_application_retries(self):
+        """retry_on_remote_error=False never retries, even if exception has retryable=True."""
+        port_a, id_a, _ = await self._start_worker_server()
+        self._register_telemetry(id_a, port_a, cpu=5.0)
+
+        port_b, id_b, _ = await self._start_worker_server()
+        self._register_telemetry(id_b, port_b, cpu=10.0)
+
+        router = TaskRouter(self.gossip_local, max_retries=1, retry_on_remote_error=False)
+        resp = await router.dispatch_task(transient_custom_error_task)
+
+        self.assertEqual(resp.status, "error")
+        self.assertEqual(_exec_count, 1)
+        self.assertEqual(resp.attempts, 1)
+
+    async def test_deterministic_error_does_not_trigger_local_fallback(self):
+        """Deterministic remote error returns remote error response without running locally."""
+        port_a, id_a, _ = await self._start_worker_server()
+        self._register_telemetry(id_a, port_a, cpu=5.0)
+
+        router = TaskRouter(
+            self.gossip_local,
+            fallback_to_local=True,
+            max_retries=1,
+            retry_on_remote_error=False,
+        )
+        resp = await router.dispatch_task(zero_division_task)
+
+        self.assertEqual(resp.status, "error")
+        self.assertEqual(_exec_count, 1)
+        self.assertEqual(resp.executed_by, f"127.0.0.1:{port_a}")
+        self.assertIsNotNone(resp.target_node_id)
+        self.assertNotEqual(resp.executed_by, "local")
+
+    async def test_retry_policy_validation_accepted_values(self):
+        """Accepted retry_on_remote_error values: False, True, 'retryable', 'all'."""
+        valid_policies = [False, True, "retryable", "all"]
+        for policy in valid_policies:
+            with self.subTest(policy=policy):
+                router = TaskRouter(self.gossip_local, retry_on_remote_error=policy)
+                self.assertEqual(router.retry_on_remote_error, policy)
+
+    async def test_retry_policy_validation_rejected_values_raise_value_error(self):
+        """
+        Rejected retry_on_remote_error values must raise ValueError (not TypeError):
+        0, 1, 2, None, [], {}, unsupported strings, arbitrary objects.
+        """
+        rejected_values = [
+            0,
+            1,
+            2,
+            -1,
+            None,
+            [],
+            {},
+            "unsupported_policy",
+            "none",
+            "true",
+            "false",
+            object(),
+        ]
+        router = TaskRouter(self.gossip_local)
+
+        for val in rejected_values:
+            with self.subTest(val=val):
+                # 1. Rejected at TaskRouter.__init__
+                with self.assertRaises(ValueError) as ctx_init:
+                    TaskRouter(self.gossip_local, retry_on_remote_error=val)
+                self.assertIsInstance(ctx_init.exception, ValueError)
+                self.assertNotIsInstance(ctx_init.exception, TypeError)
+
+                # 2. Rejected at TaskRouter.dispatch_task override
+                with self.assertRaises(ValueError) as ctx_dispatch:
+                    await router.dispatch_task(add_numbers, args=(1, 2), retry_on_remote_error=val)
+                self.assertIsInstance(ctx_dispatch.exception, ValueError)
+                self.assertNotIsInstance(ctx_dispatch.exception, TypeError)
 
     async def test_multi_worker_reassignment_chain(self):
         """

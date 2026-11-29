@@ -12,11 +12,13 @@ Test classes:
 from __future__ import annotations
 
 import asyncio
+import pickle
 import socket
 import unittest
 
 from executor import execute_task, run_task_locally
 from serializer import (
+    RESULT_MAGIC_PREFIX,
     TASK_MAGIC_PREFIX,
     deserialize_result,
     deserialize_task,
@@ -48,6 +50,36 @@ def greet(name: str, greeting: str = "Hello") -> str:
 
 def raise_value_error():
     raise ValueError("Intentional test error")
+
+
+def raise_zero_division():
+    return 1 / 0
+
+
+def raise_type_error():
+    return "string" + 42
+
+
+def raise_runtime_error():
+    raise RuntimeError("Worker runtime error")
+
+
+class CustomUnknownError(Exception):
+    """Unknown custom exception without retryable attribute."""
+    pass
+
+
+def raise_custom_unknown():
+    raise CustomUnknownError("Unknown domain error")
+
+
+class CustomTransientError(Exception):
+    """Custom exception explicitly declaring retryable = True."""
+    retryable = True
+
+
+def raise_custom_transient():
+    raise CustomTransientError("Database lock acquisition timeout")
 
 
 # ---------------------------------------------------------------------------
@@ -155,6 +187,136 @@ class TestSerializer(unittest.TestCase):
         with self.assertRaises(ValueError):
             deserialize_result(b"no prefix here")
 
+    def test_serialize_result_with_error_metadata(self):
+        """Serializes error result with explicit error_type and retryable=False."""
+        tb_str = "ZeroDivisionError: division by zero\nTraceback (most recent call last):\n  ..."
+        payload = serialize_result(
+            tb_str,
+            status="error",
+            task_id="task_err_001",
+            error_type="ZeroDivisionError",
+            retryable=False,
+        )
+        status, value, task_id, retryable, error_type = deserialize_result(
+            payload, with_metadata=True
+        )
+        self.assertEqual(status, "error")
+        self.assertEqual(value, tb_str)
+        self.assertEqual(task_id, "task_err_001")
+        self.assertFalse(retryable)
+        self.assertEqual(error_type, "ZeroDivisionError")
+
+    def test_serialize_result_with_retryable_true(self):
+        """Serializes error result with retryable=True for transient errors."""
+        payload = serialize_result(
+            "Database connection failed",
+            status="error",
+            task_id="task_transient_002",
+            error_type="TransientDatabaseError",
+            retryable=True,
+        )
+        status, value, task_id, retryable, error_type = deserialize_result(
+            payload, with_metadata=True
+        )
+        self.assertEqual(status, "error")
+        self.assertEqual(value, "Database connection failed")
+        self.assertEqual(task_id, "task_transient_002")
+        self.assertTrue(retryable)
+        self.assertEqual(error_type, "TransientDatabaseError")
+
+    def test_deserialize_result_default_metadata_values(self):
+        """When not specified, error_type defaults to None and retryable to False."""
+        payload = serialize_result(42, status="ok")
+        status, value, task_id, retryable, error_type = deserialize_result(
+            payload, with_metadata=True
+        )
+        self.assertEqual(status, "ok")
+        self.assertEqual(value, 42)
+        self.assertIsNone(task_id)
+        self.assertFalse(retryable)
+        self.assertIsNone(error_type)
+
+    def test_deserialize_result_backward_compatible_with_older_envelopes(self):
+        """Older result envelopes without error_type or retryable keys deserialize cleanly."""
+        legacy_dict = {
+            "type": "result",
+            "status": "error",
+            "value": pickle.dumps("Legacy error string"),
+            "task_id": "legacy_task_999",
+        }
+        legacy_payload = RESULT_MAGIC_PREFIX + pickle.dumps(legacy_dict)
+
+        # 1. Default 2-tuple return
+        status, value = deserialize_result(legacy_payload)
+        self.assertEqual(status, "error")
+        self.assertEqual(value, "Legacy error string")
+
+        # 2. with_task_id=True 3-tuple return
+        status, value, task_id = deserialize_result(legacy_payload, with_task_id=True)
+        self.assertEqual(status, "error")
+        self.assertEqual(value, "Legacy error string")
+        self.assertEqual(task_id, "legacy_task_999")
+
+        # 3. with_metadata=True 5-tuple return with safe defaults
+        status, value, task_id, retryable, error_type = deserialize_result(
+            legacy_payload, with_metadata=True
+        )
+        self.assertEqual(status, "error")
+        self.assertEqual(value, "Legacy error string")
+        self.assertEqual(task_id, "legacy_task_999")
+        self.assertFalse(retryable)
+        self.assertIsNone(error_type)
+
+    def test_deserialize_result_with_task_id_preservation(self):
+        """with_task_id=True preserves the exact 3-tuple return format."""
+        payload = serialize_result(100, status="ok", task_id="task_xyz")
+        res = deserialize_result(payload, with_task_id=True)
+        self.assertEqual(len(res), 3)
+        self.assertEqual(res, ("ok", 100, "task_xyz"))
+
+    def test_deserialize_result_default_returns_2tuple_even_with_metadata_present(self):
+        """Default deserialization returns strictly a 2-tuple, ignoring envelope metadata."""
+        payload = serialize_result(
+            "Crash info",
+            status="error",
+            task_id="task_meta_test",
+            error_type="TypeError",
+            retryable=False,
+        )
+        res = deserialize_result(payload)
+        self.assertEqual(len(res), 2)
+        self.assertEqual(res, ("error", "Crash info"))
+
+    def test_traceback_string_preservation_in_value(self):
+        """Multi-line traceback with quotes and unicode is preserved exactly in value."""
+        traceback_content = (
+            'Traceback (most recent call last):\n'
+            '  File "module.py", line 42, in my_func\n'
+            '    raise ValueError("Value \'abc\' is invalid: αβγ")\n'
+            'ValueError: Value \'abc\' is invalid: αβγ\n'
+        )
+        payload = serialize_result(
+            traceback_content,
+            status="error",
+            task_id="task_tb_01",
+            error_type="ValueError",
+            retryable=False,
+        )
+        # Verify via default deserializer
+        status1, value1 = deserialize_result(payload)
+        self.assertEqual(status1, "error")
+        self.assertEqual(value1, traceback_content)
+
+        # Verify via metadata deserializer
+        status2, value2, task_id2, retryable2, error_type2 = deserialize_result(
+            payload, with_metadata=True
+        )
+        self.assertEqual(status2, "error")
+        self.assertEqual(value2, traceback_content)
+        self.assertEqual(task_id2, "task_tb_01")
+        self.assertFalse(retryable2)
+        self.assertEqual(error_type2, "ValueError")
+
     # --- is_task_payload / is_result_payload helpers ---
 
     def test_is_task_payload_true(self):
@@ -240,6 +402,109 @@ class TestExecutorLocal(unittest.TestCase):
         status, value = deserialize_result(result_bytes)
         self.assertEqual(status, "error")
         self.assertIn("ValueError", value)
+
+    def test_execute_task_zero_division_error_classification(self):
+        """ZeroDivisionError is classified with error_type='ZeroDivisionError' and retryable=False."""
+        payload = serialize_task(raise_zero_division, task_id="task_zdiv_101")
+        result_bytes = execute_task(payload)
+        status, value, task_id, retryable, error_type = deserialize_result(
+            result_bytes, with_metadata=True
+        )
+        self.assertEqual(status, "error")
+        self.assertEqual(task_id, "task_zdiv_101")
+        self.assertEqual(error_type, "ZeroDivisionError")
+        self.assertFalse(retryable)
+        self.assertIn("ZeroDivisionError: division by zero", value)
+
+    def test_execute_task_value_error_classification(self):
+        """ValueError is classified with error_type='ValueError' and retryable=False."""
+        payload = serialize_task(raise_value_error, task_id="task_val_102")
+        result_bytes = execute_task(payload)
+        status, value, task_id, retryable, error_type = deserialize_result(
+            result_bytes, with_metadata=True
+        )
+        self.assertEqual(status, "error")
+        self.assertEqual(task_id, "task_val_102")
+        self.assertEqual(error_type, "ValueError")
+        self.assertFalse(retryable)
+        self.assertIn("ValueError: Intentional test error", value)
+
+    def test_execute_task_type_error_classification(self):
+        """TypeError is classified with error_type='TypeError' and retryable=False."""
+        payload = serialize_task(raise_type_error, task_id="task_type_103")
+        result_bytes = execute_task(payload)
+        status, value, task_id, retryable, error_type = deserialize_result(
+            result_bytes, with_metadata=True
+        )
+        self.assertEqual(status, "error")
+        self.assertEqual(task_id, "task_type_103")
+        self.assertEqual(error_type, "TypeError")
+        self.assertFalse(retryable)
+
+    def test_execute_task_unknown_custom_exception_classification(self):
+        """Unknown custom exceptions without retryable attribute default to retryable=False."""
+        payload = serialize_task(raise_custom_unknown, task_id="task_custom_104")
+        result_bytes = execute_task(payload)
+        status, value, task_id, retryable, error_type = deserialize_result(
+            result_bytes, with_metadata=True
+        )
+        self.assertEqual(status, "error")
+        self.assertEqual(task_id, "task_custom_104")
+        self.assertEqual(error_type, "CustomUnknownError")
+        self.assertFalse(retryable)
+        self.assertIn("CustomUnknownError: Unknown domain error", value)
+
+    def test_execute_task_runtime_error_classification(self):
+        """RuntimeError originating inside user code is classified as retryable=False."""
+        payload = serialize_task(raise_runtime_error, task_id="task_runtime_105")
+        result_bytes = execute_task(payload)
+        status, value, task_id, retryable, error_type = deserialize_result(
+            result_bytes, with_metadata=True
+        )
+        self.assertEqual(status, "error")
+        self.assertEqual(task_id, "task_runtime_105")
+        self.assertEqual(error_type, "RuntimeError")
+        self.assertFalse(retryable)
+        self.assertIn("RuntimeError: Worker runtime error", value)
+
+    def test_execute_task_custom_exception_with_retryable_true(self):
+        """Custom exception explicitly setting retryable=True returns retryable=True."""
+        payload = serialize_task(raise_custom_transient, task_id="task_transient_106")
+        result_bytes = execute_task(payload)
+        status, value, task_id, retryable, error_type = deserialize_result(
+            result_bytes, with_metadata=True
+        )
+        self.assertEqual(status, "error")
+        self.assertEqual(task_id, "task_transient_106")
+        self.assertEqual(error_type, "CustomTransientError")
+        self.assertTrue(retryable)
+        self.assertIn("CustomTransientError: Database lock acquisition timeout", value)
+
+    def test_execute_task_preserves_full_traceback_and_task_id(self):
+        """execute_task preserves the exact formatted multi-line traceback string and task_id."""
+        tid = "task_traceback_validation_99"
+        payload = serialize_task(raise_value_error, task_id=tid)
+        result_bytes = execute_task(payload)
+        status, value, task_id, retryable, error_type = deserialize_result(
+            result_bytes, with_metadata=True
+        )
+        self.assertEqual(status, "error")
+        self.assertEqual(task_id, tid)
+        self.assertIn("[Executor] Task execution raised an exception in 'raise_value_error':", value)
+        self.assertIn("Traceback (most recent call last):", value)
+        self.assertIn("ValueError: Intentional test error", value)
+
+    def test_execute_task_bad_payload_metadata_defaults(self):
+        """Deserialization errors from bad payloads produce error results with safe default metadata."""
+        result_bytes = execute_task(b"corrupted raw data")
+        status, value, task_id, retryable, error_type = deserialize_result(
+            result_bytes, with_metadata=True
+        )
+        self.assertEqual(status, "error")
+        self.assertIsNone(task_id)
+        self.assertFalse(retryable)
+        self.assertIsNone(error_type)
+        self.assertIn("Task deserialization failed", value)
 
 
 # ---------------------------------------------------------------------------

@@ -22,6 +22,7 @@ from __future__ import annotations
 import asyncio
 import os
 import socket
+import pickle
 import subprocess
 import sys
 import time
@@ -34,12 +35,13 @@ if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
 from serializer import (
+    RESULT_MAGIC_PREFIX,
     deserialize_result,
     deserialize_task,
     serialize_result,
     serialize_task,
 )
-from udp_client import AsyncUDPClient
+from udp_client import AsyncUDPClient, TaskResult
 
 
 # Sample worker functions
@@ -54,6 +56,26 @@ def slow_task(duration: float, value: Any) -> Any:
 
 def faulty_task(err_msg: str) -> None:
     raise RuntimeError(err_msg)
+
+
+def division_error_task(a: int) -> float:
+    return a / 0
+
+
+class CustomTransientError(Exception):
+    retryable = True
+
+
+def transient_error_task() -> None:
+    raise CustomTransientError("Temporary network unreachable")
+
+
+class CustomDeterministicError(Exception):
+    pass
+
+
+def deterministic_error_task() -> None:
+    raise CustomDeterministicError("Invalid account ID")
 
 
 class TestTaskIDSerializationUnit(unittest.TestCase):
@@ -334,6 +356,146 @@ class TestTaskIDDemuxIntegration(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(res_bad[0], "error")
         self.assertIn("Critical database failure", str(res_bad[1]))
+        self.assertEqual(len(self.client._pending_tasks), 0)
+
+    async def test_success_response_metadata_propagation(self):
+        """Verifies successful response metadata propagation with with_metadata=True."""
+        tid = "task_meta_succ_01"
+        await self.client.send_task(add_numbers, args=(10, 25), task_id=tid)
+        res = await self.client.receive_task_result(task_id=tid, with_metadata=True)
+
+        self.assertIsInstance(res, TaskResult)
+        self.assertEqual(res.status, "ok")
+        self.assertEqual(res.value, 35)
+        self.assertEqual(res.task_id, tid)
+        self.assertFalse(res.retryable)
+        self.assertIsNone(res.error_type)
+
+        # Verify 5-tuple unpacking works seamlessly
+        status, val, task_id, retryable, error_type = res
+        self.assertEqual(status, "ok")
+        self.assertEqual(val, 35)
+        self.assertEqual(task_id, tid)
+        self.assertFalse(retryable)
+        self.assertIsNone(error_type)
+
+    async def test_application_error_metadata_propagation_retryable_false(self):
+        """Verifies ZeroDivisionError propagates with error_type and retryable=False."""
+        tid = "task_meta_div_02"
+        await self.client.send_task(division_error_task, args=(10,), task_id=tid)
+        res = await self.client.receive_task_result(task_id=tid, with_metadata=True)
+
+        self.assertIsInstance(res, TaskResult)
+        self.assertEqual(res.status, "error")
+        self.assertEqual(res.task_id, tid)
+        self.assertEqual(res.error_type, "ZeroDivisionError")
+        self.assertFalse(res.retryable)
+        self.assertIn("ZeroDivisionError: division by zero", str(res.value))
+
+    async def test_application_error_custom_deterministic_retryable_false(self):
+        """Verifies custom exceptions without retryable flag propagate retryable=False."""
+        tid = "task_meta_det_03"
+        await self.client.send_task(deterministic_error_task, task_id=tid)
+        res = await self.client.receive_task_result(task_id=tid, with_metadata=True)
+
+        self.assertEqual(res.status, "error")
+        self.assertEqual(res.task_id, tid)
+        self.assertEqual(res.error_type, "CustomDeterministicError")
+        self.assertFalse(res.retryable)
+        self.assertIn("CustomDeterministicError: Invalid account ID", str(res.value))
+
+    async def test_application_error_metadata_propagation_retryable_true(self):
+        """Verifies custom exceptions with retryable=True propagate retryable=True."""
+        tid = "task_meta_trans_04"
+        await self.client.send_task(transient_error_task, task_id=tid)
+        res = await self.client.receive_task_result(task_id=tid, with_metadata=True)
+
+        self.assertIsInstance(res, TaskResult)
+        self.assertEqual(res.status, "error")
+        self.assertEqual(res.task_id, tid)
+        self.assertEqual(res.error_type, "CustomTransientError")
+        self.assertTrue(res.retryable)
+        self.assertIn("CustomTransientError: Temporary network unreachable", str(res.value))
+
+    async def test_legacy_response_envelope_without_metadata_compatibility(self):
+        """Verifies backward compatibility when receiving older response envelopes without metadata."""
+        tid = "legacy_meta_tid_05"
+        fut = asyncio.get_running_loop().create_future()
+        self.client._pending_tasks[tid] = fut
+        self.client._ensure_listener()
+
+        # Construct raw legacy envelope lacking retryable/error_type keys
+        legacy_dict = {
+            "type": "result",
+            "status": "ok",
+            "value": pickle.dumps("legacy_result_value"),
+            "task_id": tid,
+        }
+        legacy_bytes = RESULT_MAGIC_PREFIX + pickle.dumps(legacy_dict)
+
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+            sender.sendto(legacy_bytes, self.client.sock.getsockname())
+
+        res = await self.client.receive_task_result(task_id=tid, with_metadata=True)
+        self.assertEqual(res.status, "ok")
+        self.assertEqual(res.value, "legacy_result_value")
+        self.assertEqual(res.task_id, tid)
+        self.assertFalse(res.retryable)
+        self.assertIsNone(res.error_type)
+
+    async def test_default_receive_task_result_returns_2tuple(self):
+        """Verifies receive_task_result returns strictly a 2-tuple when with_metadata=False."""
+        tid = "task_2tuple_compat_06"
+        await self.client.send_task(transient_error_task, task_id=tid)
+        res = await self.client.receive_task_result(task_id=tid)
+
+        self.assertIsInstance(res, tuple)
+        self.assertEqual(len(res), 2)
+        status, value = res
+        self.assertEqual(status, "error")
+        self.assertIn("CustomTransientError", str(value))
+
+    async def test_concurrent_tasks_metadata_demultiplexing(self):
+        """Verifies concurrent tasks correctly receive their own distinct metadata without cross-talk."""
+        tids = [f"concurrent_meta_{i}" for i in range(4)]
+
+        # Dispatch 4 heterogeneous tasks
+        await self.client.send_task(add_numbers, args=(1, 2), task_id=tids[0])
+        await self.client.send_task(transient_error_task, task_id=tids[1])
+        await self.client.send_task(division_error_task, args=(5,), task_id=tids[2])
+        await self.client.send_task(add_numbers, args=(10, 20), task_id=tids[3])
+
+        # Receive all concurrently with with_metadata=True
+        results = await asyncio.gather(
+            *[self.client.receive_task_result(task_id=tid, with_metadata=True) for tid in tids]
+        )
+
+        # Task 0: add_numbers -> ok, 3
+        self.assertEqual(results[0].status, "ok")
+        self.assertEqual(results[0].value, 3)
+        self.assertEqual(results[0].task_id, tids[0])
+        self.assertFalse(results[0].retryable)
+        self.assertIsNone(results[0].error_type)
+
+        # Task 1: transient_error_task -> error, retryable=True
+        self.assertEqual(results[1].status, "error")
+        self.assertEqual(results[1].task_id, tids[1])
+        self.assertTrue(results[1].retryable)
+        self.assertEqual(results[1].error_type, "CustomTransientError")
+
+        # Task 2: division_error_task -> error, retryable=False
+        self.assertEqual(results[2].status, "error")
+        self.assertEqual(results[2].task_id, tids[2])
+        self.assertFalse(results[2].retryable)
+        self.assertEqual(results[2].error_type, "ZeroDivisionError")
+
+        # Task 3: add_numbers -> ok, 30
+        self.assertEqual(results[3].status, "ok")
+        self.assertEqual(results[3].value, 30)
+        self.assertEqual(results[3].task_id, tids[3])
+        self.assertFalse(results[3].retryable)
+        self.assertIsNone(results[3].error_type)
+
         self.assertEqual(len(self.client._pending_tasks), 0)
 
 

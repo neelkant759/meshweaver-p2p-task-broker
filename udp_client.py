@@ -19,7 +19,7 @@ import argparse
 import asyncio
 import socket
 import sys
-from typing import Any, Callable, Dict, Tuple, Optional
+from typing import Any, Callable, Dict, NamedTuple, Optional, Tuple, Union
 import uuid
 
 from serializer import (
@@ -39,6 +39,24 @@ DEFAULT_SERVER_HOST: str = "127.0.0.1"
 DEFAULT_SERVER_PORT: int = 8000
 DEFAULT_TIMEOUT: float = 3.0
 BUFFER_SIZE: int = 4096
+
+
+class TaskResult(NamedTuple):
+    """
+    Structured execution result envelope returned by AsyncUDPClient.
+
+    Fields:
+        status: 'ok' or 'error'
+        value: Return value of the callable or error traceback string
+        task_id: Correlation identifier for the task
+        retryable: Boolean indicating if an error is transient/retryable
+        error_type: Class name of the exception if status is 'error', else None
+    """
+    status: str
+    value: Any
+    task_id: Optional[str] = None
+    retryable: bool = False
+    error_type: Optional[str] = None
 
 
 class AsyncUDPClient:
@@ -71,7 +89,7 @@ class AsyncUDPClient:
         self._is_open: bool = False
 
         # Task correlation & demultiplexing state
-        self._pending_tasks: Dict[str, asyncio.Future[Tuple[str, Any]]] = {}
+        self._pending_tasks: Dict[str, asyncio.Future[Any]] = {}
         self._listener_task: Optional[asyncio.Task] = None
         self._text_response_queue: asyncio.Queue[Tuple[str, Tuple[str, int]]] = asyncio.Queue()
         self._last_task_id: Optional[str] = None
@@ -184,16 +202,26 @@ class AsyncUDPClient:
                 # Route 1: MeshWeaver Task Result Payload
                 if is_result_payload(payload_to_process):
                     try:
-                        status, value, task_id = deserialize_result(payload_to_process, with_task_id=True)
+                        status, value, task_id, retryable, error_type = deserialize_result(
+                            payload_to_process, with_metadata=True
+                        )
                     except Exception as parse_err:
                         # Safeguard 6: Malformed response must not crash listener
                         print(f"[Client Warning] Received malformed result payload from {addr}: {parse_err}")
                         continue
 
+                    result_obj = TaskResult(
+                        status=status,
+                        value=value,
+                        task_id=task_id,
+                        retryable=retryable,
+                        error_type=error_type,
+                    )
+
                     if task_id and task_id in self._pending_tasks:
                         fut = self._pending_tasks[task_id]
                         if not fut.done():
-                            fut.set_result((status, value))
+                            fut.set_result(result_obj)
                         else:
                             # Safeguard 6: Duplicate response safely ignored
                             print(f"[Client Warning] Duplicate response received for task_id={task_id!r}. Dropping.")
@@ -202,7 +230,7 @@ class AsyncUDPClient:
                         if len(self._pending_tasks) == 1:
                             fut = next(iter(self._pending_tasks.values()))
                             if not fut.done():
-                                fut.set_result((status, value))
+                                fut.set_result(result_obj)
                         else:
                             print(
                                 f"[Client Warning] Unidentified legacy response dropped because "
@@ -371,7 +399,8 @@ class AsyncUDPClient:
         self,
         task_id: Optional[str] = None,
         timeout: Optional[float] = None,
-    ) -> Tuple[str, Any]:
+        with_metadata: bool = False,
+    ) -> Union[Tuple[str, Any], TaskResult]:
         """
         Awaits and returns the execution result corresponding to the specified task_id.
 
@@ -383,11 +412,13 @@ class AsyncUDPClient:
             task_id: Optional task identifier to await. Defaults to the last sent task
                      or the single pending task if only one is outstanding.
             timeout: Optional per-task timeout in seconds. Defaults to self.timeout.
+            with_metadata: When True, returns a 5-element TaskResult namedtuple:
+                           (status, value, task_id, retryable, error_type).
+                           When False (default), returns a 2-tuple (status, value) for
+                           complete backward compatibility with existing callers.
 
         Returns:
-            Tuple[str, Any]: (status, value) where status is 'ok' or 'error'
-                             and value is the function's return value or an
-                             error description string.
+            Tuple[str, Any] if with_metadata is False, or TaskResult if with_metadata is True.
 
         Raises:
             RuntimeError: If socket is not open or task target cannot be resolved.
@@ -414,8 +445,27 @@ class AsyncUDPClient:
 
         self._ensure_listener()
         try:
-            status, value = await asyncio.wait_for(fut, timeout=effective_timeout)
+            raw_res = await asyncio.wait_for(fut, timeout=effective_timeout)
+            if isinstance(raw_res, TaskResult):
+                result_obj = raw_res
+                status, value = raw_res.status, raw_res.value
+            elif isinstance(raw_res, tuple):
+                if len(raw_res) == 5:
+                    result_obj = TaskResult(*raw_res)
+                    status, value = raw_res[0], raw_res[1]
+                else:
+                    status, value = raw_res[0], raw_res[1]
+                    result_obj = TaskResult(status=status, value=value, task_id=target_task_id)
+            else:
+                status, value = "ok", raw_res
+                result_obj = TaskResult(status=status, value=value, task_id=target_task_id)
+
+            if result_obj.task_id is None and target_task_id is not None:
+                result_obj = result_obj._replace(task_id=target_task_id)
+
             print(f"[Client] Task [{target_task_id}] result received: status={status!r}, value={value!r}")
+            if with_metadata:
+                return result_obj
             return status, value
         except asyncio.TimeoutError:
             print(f"[Client Error] Task [{target_task_id}] result timed out after {effective_timeout}s")

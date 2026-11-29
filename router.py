@@ -22,12 +22,41 @@ import uuid
 from dht import Peer
 from executor import run_task_locally
 from gossip import GossipEngine, NodeResourceMetrics, PeerTelemetry
-from udp_client import AsyncUDPClient
+from udp_client import AsyncUDPClient, TaskResult
 
 
 class NoPeerAvailableError(Exception):
     """Raised when no active, non-stale peers are eligible for task scheduling."""
     pass
+
+
+VALID_RETRY_POLICIES: Set[Any] = {False, True, "retryable", "all"}
+_DEFAULT_POLICY = object()
+
+
+def validate_retry_policy(policy: Any) -> None:
+    """
+    Validate that a retry_on_remote_error policy is strictly one of:
+    - False (actual bool)
+    - True (actual bool)
+    - "retryable" (string)
+    - "all" (string)
+
+    Rejects 0, 1, other integers, None, lists, dicts, unsupported strings,
+    and arbitrary objects with ValueError.
+    """
+    if type(policy) is bool:
+        valid = True
+    elif isinstance(policy, str):
+        valid = policy in ("retryable", "all")
+    else:
+        valid = False
+
+    if not valid:
+        raise ValueError(
+            f"Invalid retry_on_remote_error policy: {policy!r}. "
+            f"Must be one of False, True, 'retryable', or 'all'."
+        )
 
 
 @dataclass
@@ -76,7 +105,7 @@ class TaskRouter:
         fallback_to_local: bool = False,
         max_retries: int = 0,
         retry_delay: float = 0.0,
-        retry_on_remote_error: bool = False,
+        retry_on_remote_error: bool | str = False,
         secret_key: Optional[bytes | str] = None,
         enforce_signatures: bool = False,
     ) -> None:
@@ -89,16 +118,20 @@ class TaskRouter:
             fallback_to_local: Whether to fallback to local execution when no remote peer is available.
             max_retries: Maximum number of reassignment retries on worker failure (default: 0).
             retry_delay: Delay in seconds before re-attempting task dispatch (default: 0.0).
-            retry_on_remote_error: Whether to reassign task if worker returns an execution error (default: False).
+            retry_on_remote_error: Policy for retrying on remote execution errors:
+                                   False (default): Never retry application errors.
+                                   True or 'retryable': Retry only when error has retryable=True.
+                                   'all': Legacy compatibility mode; retry all remote errors.
             secret_key: Optional HMAC-SHA256 secret key for signing dispatched tasks.
             enforce_signatures: Whether to enforce cryptographic signatures on responses.
         """
+        validate_retry_policy(retry_on_remote_error)
         self.gossip_engine: GossipEngine = gossip_engine
         self.stale_threshold: float = stale_threshold
         self.fallback_to_local: bool = fallback_to_local
         self.max_retries: int = max_retries
         self.retry_delay: float = retry_delay
-        self.retry_on_remote_error: bool = retry_on_remote_error
+        self.retry_on_remote_error: bool | str = retry_on_remote_error
         self.secret_key: Optional[bytes | str] = secret_key
         self.enforce_signatures: bool = enforce_signatures
 
@@ -231,7 +264,7 @@ class TaskRouter:
         now: Optional[float] = None,
         max_retries: Optional[int] = None,
         retry_delay: Optional[float] = None,
-        retry_on_remote_error: Optional[bool] = None,
+        retry_on_remote_error: Any = _DEFAULT_POLICY,
         secret_key: Optional[bytes | str] = None,
         enforce_signatures: Optional[bool] = None,
     ) -> TaskExecutionResponse:
@@ -259,7 +292,10 @@ class TaskRouter:
             now: Optional reference timestamp for staleness filtering.
             max_retries: Maximum number of retries upon worker failure (defaults to self.max_retries).
             retry_delay: Optional delay in seconds before retrying (defaults to self.retry_delay).
-            retry_on_remote_error: Whether to retry when worker returns an execution error (defaults to self.retry_on_remote_error).
+            retry_on_remote_error: Policy for retrying on remote execution errors:
+                                   False (default): Never retry application errors.
+                                   True or 'retryable': Retry only when error has retryable=True.
+                                   'all': Legacy compatibility mode; retry all remote errors.
 
         Returns:
             TaskExecutionResponse: Complete execution record including task_id, status,
@@ -270,6 +306,7 @@ class TaskRouter:
             NoPeerAvailableError: If no eligible remote peers exist and fallback_to_local is False.
             TimeoutError: If all selected remote peers fail to return a result within the timeout.
             RuntimeError / OSError: On network or communication failures.
+            ValueError: If retry_on_remote_error has an unsupported policy value.
         """
         if task_id is None:
             task_id = f"task_{uuid.uuid4().hex[:12]}"
@@ -281,8 +318,11 @@ class TaskRouter:
         effective_max_retries = max_retries if max_retries is not None else self.max_retries
         effective_retry_delay = retry_delay if retry_delay is not None else self.retry_delay
         effective_retry_on_error = (
-            retry_on_remote_error if retry_on_remote_error is not None else self.retry_on_remote_error
+            retry_on_remote_error
+            if retry_on_remote_error is not _DEFAULT_POLICY
+            else self.retry_on_remote_error
         )
+        validate_retry_policy(effective_retry_on_error)
         effective_secret_key = secret_key if secret_key is not None else self.secret_key
         effective_enforce_sig = (
             enforce_signatures if enforce_signatures is not None else self.enforce_signatures
@@ -332,12 +372,37 @@ class TaskRouter:
                     actual_task_id = await client.send_task(
                         func, args=args, kwargs=kwargs, task_id=task_id
                     )
-                    status, val = await client.receive_task_result(
-                        task_id=actual_task_id, timeout=timeout
+                    res = await client.receive_task_result(
+                        task_id=actual_task_id, timeout=timeout, with_metadata=True
                     )
 
-                if status == "error" and effective_retry_on_error:
-                    raise RuntimeError(f"Remote execution returned error status: {val}")
+                status = getattr(res, "status", res[0])
+                val = getattr(res, "value", res[1])
+                retryable = getattr(res, "retryable", False)
+
+                if status == "error":
+                    should_retry = False
+                    if effective_retry_on_error == "all":
+                        should_retry = True
+                    elif effective_retry_on_error in (True, "retryable"):
+                        should_retry = bool(retryable)
+
+                    if should_retry:
+                        raise RuntimeError(f"Remote execution returned error status: {val}")
+
+                    # Deterministic or non-retryable application error:
+                    # Return immediately without retrying and without local fallback
+                    duration_ms = (time.perf_counter() - start_time) * 1000.0
+                    return TaskExecutionResponse(
+                        task_id=task_id,
+                        status=status,
+                        result=val,
+                        executed_by=f"{peer.ip}:{peer.port}",
+                        target_node_id=peer.node_id,
+                        round_trip_ms=round(duration_ms, 2),
+                        attempts=attempts + 1,
+                        retries=attempts,
+                    )
 
                 duration_ms = (time.perf_counter() - start_time) * 1000.0
                 return TaskExecutionResponse(
@@ -388,7 +453,7 @@ class TaskRouter:
         now: Optional[float] = None,
         max_retries: Optional[int] = None,
         retry_delay: Optional[float] = None,
-        retry_on_remote_error: Optional[bool] = None,
+        retry_on_remote_error: Any = _DEFAULT_POLICY,
         secret_key: Optional[bytes | str] = None,
         enforce_signatures: Optional[bool] = None,
     ) -> TaskExecutionResponse:
@@ -405,5 +470,7 @@ class TaskRouter:
                 max_retries=max_retries,
                 retry_delay=retry_delay,
                 retry_on_remote_error=retry_on_remote_error,
+                secret_key=secret_key,
+                enforce_signatures=enforce_signatures,
             )
         )

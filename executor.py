@@ -77,13 +77,21 @@ def execute_task(payload: bytes) -> bytes:
         print(f"[Executor] Task completed. Result: {result!r}")
         return serialize_result(result, status="ok", task_id=task_id)
     except Exception as exc:
+        error_type = type(exc).__name__
+        retryable = bool(getattr(exc, "retryable", False))
         error_msg = (
             f"[Executor] Task execution raised an exception in '{func_name}': "
-            f"{type(exc).__name__}: {exc}\n"
+            f"{error_type}: {exc}\n"
             f"{traceback.format_exc()}"
         )
         print(error_msg)
-        return serialize_result(error_msg, status="error", task_id=task_id)
+        return serialize_result(
+            error_msg,
+            status="error",
+            task_id=task_id,
+            error_type=error_type,
+            retryable=retryable,
+        )
 
 
 def run_task_locally(
