@@ -498,6 +498,58 @@ class TestTaskIDDemuxIntegration(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(len(self.client._pending_tasks), 0)
 
+    async def test_duplicate_pending_task_id_rejected_without_sending_datagram(self):
+        """
+        Submitting a second concurrent request with an already-pending task_id
+        must raise ValueError without sending a UDP datagram or overwriting the
+        first caller's pending Future.
+        """
+        from unittest.mock import patch
+
+        tid = "dup_pending_tid_01"
+        await self.client.send_task(slow_task, args=(0.15, "FIRST_OK"), task_id=tid)
+        original_fut = self.client._pending_tasks[tid]
+
+        loop = asyncio.get_running_loop()
+        with patch.object(loop, "sock_sendto", wraps=loop.sock_sendto) as mock_sendto:
+            with self.assertRaises(ValueError) as ctx:
+                await self.client.send_task(add_numbers, args=(1, 2), task_id=tid)
+            self.assertIn("already pending", str(ctx.exception))
+            mock_sendto.assert_not_called()
+
+        # Original Future must remain intact and resolve normally
+        self.assertIs(self.client._pending_tasks.get(tid), original_fut)
+        status, value = await self.client.receive_task_result(task_id=tid)
+        self.assertEqual(status, "ok")
+        self.assertEqual(value, "FIRST_OK")
+        self.assertEqual(len(self.client._pending_tasks), 0)
+
+    async def test_cleanup_only_removes_own_future(self):
+        """
+        Cleanup in receive_task_result() must only remove the exact Future
+        registered for that request, never another request's Future.
+        """
+        tid = "cleanup_identity_tid_01"
+        loop = asyncio.get_running_loop()
+        fut1 = loop.create_future()
+        fut2 = loop.create_future()
+
+        self.client._pending_tasks[tid] = fut1
+        waiter_task = asyncio.create_task(
+            self.client.receive_task_result(task_id=tid, timeout=1.0)
+        )
+        await asyncio.sleep(0.02)
+
+        # Simulate another Future now occupying the same key before waiter_task's finally runs
+        self.client._pending_tasks[tid] = fut2
+        waiter_task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await waiter_task
+
+        # fut2 must still be present and untouched
+        self.assertIs(self.client._pending_tasks.get(tid), fut2)
+        self.client._pending_tasks.pop(tid, None)
+
 
 if __name__ == "__main__":
     unittest.main()

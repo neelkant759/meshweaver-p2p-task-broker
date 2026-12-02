@@ -140,6 +140,54 @@ class TestUDPPingPongIntegration(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(addr[1], self.port)
             self.assertIn("Unexpected message 'HELLO_PEER'", response)
 
+    async def test_client_explicit_lan_bind_all_interfaces_with_ephemeral_port(self):
+        """AsyncUDPClient supports explicit LAN binding (0.0.0.0) with an OS-assigned ephemeral port."""
+        async with AsyncUDPClient(
+            server_host="127.0.0.1",
+            server_port=self.port,
+            timeout=2.0,
+            local_host="0.0.0.0",
+        ) as client:
+            bound_ip, bound_port = client.sock.getsockname()
+            self.assertEqual(client.local_host, "0.0.0.0")
+            self.assertEqual(bound_ip, "0.0.0.0")
+            self.assertGreater(bound_port, 0)
+            self.assertEqual(client.server_host, "127.0.0.1")
+            self.assertTrue(await client.ping())
+
+    async def test_client_auto_selects_bind_address_from_target_host(self):
+        """When local_host is omitted, loopback targets bind 127.0.0.1 and LAN targets bind 0.0.0.0."""
+        async with AsyncUDPClient(
+            server_host="127.0.0.1", server_port=self.port, timeout=2.0
+        ) as loopback_client:
+            self.assertEqual(loopback_client.local_host, "127.0.0.1")
+            self.assertEqual(loopback_client.sock.getsockname()[0], "127.0.0.1")
+            self.assertTrue(await loopback_client.ping())
+
+        lan_client = AsyncUDPClient(server_host="192.168.1.50", server_port=8000)
+        self.assertEqual(lan_client.local_host, "0.0.0.0")
+        self.assertEqual(lan_client.server_host, "192.168.1.50")
+
+    async def test_client_explicit_loopback_bind_and_ping(self):
+        """AsyncUDPClient supports explicit loopback binding (127.0.0.1) for local-only tests."""
+        async with AsyncUDPClient(
+            server_host="127.0.0.1",
+            server_port=self.port,
+            timeout=2.0,
+            local_host="127.0.0.1",
+        ) as client:
+            bound_ip, bound_port = client.sock.getsockname()
+            self.assertEqual(bound_ip, "127.0.0.1")
+            self.assertGreater(bound_port, 0)
+            self.assertTrue(await client.ping())
+
+    def test_client_invalid_local_host_raises_value_error(self):
+        """Empty or non-string local_host raises ValueError."""
+        for bad_host in ("", "   ", 123):
+            with self.subTest(local_host=bad_host):
+                with self.assertRaises(ValueError):
+                    AsyncUDPClient(local_host=bad_host)  # type: ignore[arg-type]
+
 
 if __name__ == "__main__":
     unittest.main()

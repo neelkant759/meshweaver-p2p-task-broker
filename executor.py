@@ -26,11 +26,60 @@ import traceback
 from typing import Any, Callable, Dict, Tuple
 
 from serializer import (
+    MAX_PAYLOAD_BYTES,
     deserialize_task,
     is_task_payload,
     serialize_result,
 )
 from task_registry import TaskExecutionRegistry, TaskRecord, TaskState
+
+
+def _serialize_error_safely(
+    error_msg: str,
+    *,
+    task_id: str | None,
+    error_type: str,
+    retryable: bool,
+) -> bytes:
+    """
+    Serialize an error response, safely shortening oversized tracebacks so the
+    error envelope always fits within MAX_PAYLOAD_BYTES while preserving
+    task_id, error_type, and retryable metadata.
+    """
+    try:
+        return serialize_result(
+            error_msg,
+            status="error",
+            task_id=task_id,
+            error_type=error_type,
+            retryable=retryable,
+        )
+    except ValueError:
+        marker = "\n... [traceback truncated to fit UDP payload limit] ...\n"
+        budget = min(len(error_msg), max(0, MAX_PAYLOAD_BYTES - 1024))
+        while budget > 128:
+            head_len = budget // 2
+            tail_len = budget - head_len
+            truncated = f"{error_msg[:head_len]}{marker}{error_msg[-tail_len:]}"
+            try:
+                return serialize_result(
+                    truncated,
+                    status="error",
+                    task_id=task_id,
+                    error_type=error_type,
+                    retryable=retryable,
+                )
+            except ValueError:
+                budget //= 2
+
+        minimal_msg = f"[Executor] {error_type} (traceback truncated to fit UDP payload limit)"
+        return serialize_result(
+            minimal_msg,
+            status="error",
+            task_id=task_id,
+            error_type=error_type,
+            retryable=retryable,
+        )
 
 
 def execute_task(payload: bytes) -> bytes:
@@ -85,9 +134,8 @@ def execute_task(payload: bytes) -> bytes:
             f"{traceback.format_exc()}"
         )
         print(error_msg)
-        return serialize_result(
+        return _serialize_error_safely(
             error_msg,
-            status="error",
             task_id=task_id,
             error_type=error_type,
             retryable=retryable,

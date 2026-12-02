@@ -30,6 +30,14 @@ class NoPeerAvailableError(Exception):
     pass
 
 
+class _RetryableRemoteError(Exception):
+    """Internal control-flow exception wrapping a retryable remote TaskExecutionResponse."""
+
+    def __init__(self, response: TaskExecutionResponse) -> None:
+        super().__init__(f"Remote execution returned error status: {response.result}")
+        self.response: TaskExecutionResponse = response
+
+
 VALID_RETRY_POLICIES: Set[Any] = {False, True, "retryable", "all"}
 _DEFAULT_POLICY = object()
 
@@ -334,12 +342,20 @@ class TaskRouter:
 
         attempts = 0
         last_exception: Optional[Exception] = None
+        last_remote_error_response: Optional[TaskExecutionResponse] = None
 
         while True:
             # Step 1: Select peer excluding previously failed or user-excluded nodes
             try:
                 peer, metrics = self.select_target_peer(exclude_nodes=excluded, now=now)
             except NoPeerAvailableError as no_peer_err:
+                if (
+                    last_remote_error_response is not None
+                    and isinstance(last_exception, _RetryableRemoteError)
+                ):
+                    duration_ms = (time.perf_counter() - start_time) * 1000.0
+                    last_remote_error_response.round_trip_ms = round(duration_ms, 2)
+                    return last_remote_error_response
                 if self.fallback_to_local:
                     status, val = run_task_locally(func, args=args, kwargs=kwargs)
                     duration_ms = (time.perf_counter() - start_time) * 1000.0
@@ -387,13 +403,8 @@ class TaskRouter:
                     elif effective_retry_on_error in (True, "retryable"):
                         should_retry = bool(retryable)
 
-                    if should_retry:
-                        raise RuntimeError(f"Remote execution returned error status: {val}")
-
-                    # Deterministic or non-retryable application error:
-                    # Return immediately without retrying and without local fallback
                     duration_ms = (time.perf_counter() - start_time) * 1000.0
-                    return TaskExecutionResponse(
+                    error_response = TaskExecutionResponse(
                         task_id=task_id,
                         status=status,
                         result=val,
@@ -403,6 +414,14 @@ class TaskRouter:
                         attempts=attempts + 1,
                         retries=attempts,
                     )
+
+                    if should_retry:
+                        last_remote_error_response = error_response
+                        raise _RetryableRemoteError(error_response)
+
+                    # Deterministic or non-retryable application error:
+                    # Return immediately without retrying and without local fallback
+                    return error_response
 
                 duration_ms = (time.perf_counter() - start_time) * 1000.0
                 return TaskExecutionResponse(
@@ -415,6 +434,22 @@ class TaskRouter:
                     attempts=attempts + 1,
                     retries=attempts,
                 )
+
+            except _RetryableRemoteError as app_err:
+                last_exception = app_err
+                attempts += 1
+                # Exclude failed peer so retry targets a different healthy peer
+                excluded.add(peer.node_id.strip().lower())
+
+                # When application-error retries are exhausted, return the structured
+                # remote error response directly (never raise or fallback to local).
+                if attempts > effective_max_retries:
+                    duration_ms = (time.perf_counter() - start_time) * 1000.0
+                    app_err.response.round_trip_ms = round(duration_ms, 2)
+                    return app_err.response
+
+                if effective_retry_delay > 0:
+                    await asyncio.sleep(effective_retry_delay)
 
             except (TimeoutError, ConnectionResetError, OSError, RuntimeError) as exc:
                 last_exception = exc

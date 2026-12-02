@@ -18,6 +18,7 @@ import unittest
 
 from executor import execute_task, run_task_locally
 from serializer import (
+    MAX_PAYLOAD_BYTES,
     RESULT_MAGIC_PREFIX,
     TASK_MAGIC_PREFIX,
     deserialize_result,
@@ -80,6 +81,22 @@ class CustomTransientError(Exception):
 
 def raise_custom_transient():
     raise CustomTransientError("Database lock acquisition timeout")
+
+
+def echo_large_payload(data: str) -> str:
+    return data
+
+
+def generate_oversized_result() -> str:
+    return "X" * (MAX_PAYLOAD_BYTES + 10_000)
+
+
+def raise_oversized_deterministic_error() -> None:
+    raise ValueError("E" * (MAX_PAYLOAD_BYTES + 20_000))
+
+
+def raise_oversized_retryable_error() -> None:
+    raise CustomTransientError("T" * (MAX_PAYLOAD_BYTES + 20_000))
 
 
 # ---------------------------------------------------------------------------
@@ -592,6 +609,204 @@ class TestTaskSocketIntegration(unittest.IsolatedAsyncioTestCase):
             success = await client.ping()
 
         self.assertTrue(success)
+
+
+class TestLargePayloadAndLimits(unittest.IsolatedAsyncioTestCase):
+    """
+    Regression tests verifying UDP receive buffer alignment (BUFFER_SIZE = 65535)
+    and consistent MAX_PAYLOAD_BYTES enforcement for both task requests and results.
+    """
+
+    async def asyncSetUp(self):
+        tmp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        tmp.bind(("127.0.0.1", 0))
+        self.port = tmp.getsockname()[1]
+        tmp.close()
+
+        self.server_task = asyncio.create_task(run_server("127.0.0.1", self.port))
+        await asyncio.sleep(0.05)
+
+    async def asyncTearDown(self):
+        self.server_task.cancel()
+        try:
+            await self.server_task
+        except asyncio.CancelledError:
+            pass
+
+    def test_serialize_task_larger_than_4096_bytes(self):
+        """Task request > 4096 bytes serializes and deserializes cleanly."""
+        large_arg = "A" * 12_000
+        payload = serialize_task(echo_large_payload, args=(large_arg,), task_id="task_large_req")
+        self.assertGreater(len(payload), 4096)
+        self.assertLessEqual(len(payload), MAX_PAYLOAD_BYTES)
+
+        func, args, kwargs, tid = deserialize_task(payload, with_task_id=True)
+        self.assertEqual(tid, "task_large_req")
+        self.assertEqual(func(*args, **kwargs), large_arg)
+
+    def test_serialize_result_larger_than_4096_bytes(self):
+        """Result > 4096 bytes serializes and deserializes cleanly with metadata."""
+        large_res = "B" * 12_000
+        payload = serialize_result(
+            large_res,
+            status="ok",
+            task_id="task_large_res",
+            error_type=None,
+            retryable=False,
+        )
+        self.assertGreater(len(payload), 4096)
+        self.assertLessEqual(len(payload), MAX_PAYLOAD_BYTES)
+
+        status, value, tid, retryable, err_type = deserialize_result(
+            payload, with_metadata=True
+        )
+        self.assertEqual(status, "ok")
+        self.assertEqual(value, large_res)
+        self.assertEqual(tid, "task_large_res")
+        self.assertFalse(retryable)
+        self.assertIsNone(err_type)
+
+    def test_oversized_task_request_raises_value_error(self):
+        """Task request exceeding MAX_PAYLOAD_BYTES raises ValueError."""
+        oversized_arg = "C" * (MAX_PAYLOAD_BYTES + 1_000)
+        with self.assertRaises(ValueError):
+            serialize_task(echo_large_payload, args=(oversized_arg,), task_id="task_too_big")
+
+    def test_oversized_result_raises_value_error(self):
+        """Result exceeding MAX_PAYLOAD_BYTES raises ValueError instead of overflowing UDP."""
+        oversized_res = "D" * (MAX_PAYLOAD_BYTES + 1_000)
+        with self.assertRaises(ValueError):
+            serialize_result(oversized_res, status="ok", task_id="task_res_too_big")
+
+    async def test_e2e_udp_large_payload_above_4096_bytes(self):
+        """End-to-end UDP round-trip with request and response > 4096 bytes."""
+        large_text = "MESHWEAVER_" * 1_500  # ~16.5 KB, well above 4096 and below 60_000
+        async with AsyncUDPClient(
+            server_host="127.0.0.1", server_port=self.port, timeout=3.0
+        ) as client:
+            tid = await client.send_task(
+                echo_large_payload, args=(large_text,), task_id="task_e2e_large_01"
+            )
+            res = await client.receive_task_result(task_id=tid, with_metadata=True)
+
+        self.assertEqual(res.status, "ok")
+        self.assertEqual(res.task_id, "task_e2e_large_01")
+        self.assertEqual(res.value, large_text)
+
+    async def test_e2e_udp_large_signed_payload_with_hmac(self):
+        """End-to-end UDP round-trip > 4096 bytes with HMAC-SHA256 signatures enforced."""
+        tmp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        tmp.bind(("127.0.0.1", 0))
+        sec_port = tmp.getsockname()[1]
+        tmp.close()
+
+        secret = "meshweaver-large-payload-secret"
+        sec_server = asyncio.create_task(
+            run_server("127.0.0.1", sec_port, secret_key=secret, enforce_signatures=True)
+        )
+        await asyncio.sleep(0.05)
+
+        try:
+            large_text = "SIGNED_" * 2_000  # ~14 KB + 37-byte HMAC header
+            async with AsyncUDPClient(
+                server_host="127.0.0.1",
+                server_port=sec_port,
+                timeout=3.0,
+                secret_key=secret,
+                enforce_signatures=True,
+            ) as client:
+                tid = await client.send_task(
+                    echo_large_payload, args=(large_text,), task_id="task_e2e_signed_large"
+                )
+                res = await client.receive_task_result(task_id=tid, with_metadata=True)
+
+            self.assertEqual(res.status, "ok")
+            self.assertEqual(res.task_id, "task_e2e_signed_large")
+            self.assertEqual(res.value, large_text)
+        finally:
+            sec_server.cancel()
+            try:
+                await sec_server
+            except asyncio.CancelledError:
+                pass
+
+    async def test_e2e_udp_oversized_request_rejected_cleanly(self):
+        """AsyncUDPClient.send_task rejects oversized request with ValueError."""
+        oversized_text = "Z" * (MAX_PAYLOAD_BYTES + 1_000)
+        async with AsyncUDPClient(
+            server_host="127.0.0.1", server_port=self.port, timeout=2.0
+        ) as client:
+            with self.assertRaises(ValueError):
+                await client.send_task(
+                    echo_large_payload, args=(oversized_text,), task_id="task_oversized_req"
+                )
+            self.assertEqual(len(client._pending_tasks), 0)
+
+    async def test_e2e_udp_oversized_result_returns_error_without_truncation(self):
+        """Worker returning an oversized result returns a clear error instead of silently truncating."""
+        async with AsyncUDPClient(
+            server_host="127.0.0.1", server_port=self.port, timeout=3.0
+        ) as client:
+            tid = await client.send_task(
+                generate_oversized_result, task_id="task_oversized_res"
+            )
+            res = await client.receive_task_result(task_id=tid, with_metadata=True)
+
+        self.assertEqual(res.status, "error")
+        self.assertEqual(res.task_id, "task_oversized_res")
+        self.assertEqual(res.error_type, "ValueError")
+        self.assertFalse(res.retryable)
+        self.assertIn("UDP transmission limit", str(res.value))
+
+    def test_execute_task_oversized_traceback_non_retryable_preserves_metadata(self):
+        """Oversized exception traceback is safely shortened while preserving task_id, error_type, and retryable=False."""
+        task_bytes = serialize_task(
+            raise_oversized_deterministic_error, task_id="task_big_tb_det"
+        )
+        result_bytes = execute_task(task_bytes)
+        self.assertLessEqual(len(result_bytes), MAX_PAYLOAD_BYTES)
+
+        status, value, tid, retryable, err_type = deserialize_result(
+            result_bytes, with_metadata=True
+        )
+        self.assertEqual(status, "error")
+        self.assertEqual(tid, "task_big_tb_det")
+        self.assertEqual(err_type, "ValueError")
+        self.assertFalse(retryable)
+        self.assertIn("traceback truncated to fit UDP payload limit", value)
+
+    def test_execute_task_oversized_traceback_retryable_preserves_metadata(self):
+        """Oversized retryable exception traceback preserves retryable=True, error_type, and task_id."""
+        task_bytes = serialize_task(
+            raise_oversized_retryable_error, task_id="task_big_tb_retry"
+        )
+        result_bytes = execute_task(task_bytes)
+        self.assertLessEqual(len(result_bytes), MAX_PAYLOAD_BYTES)
+
+        status, value, tid, retryable, err_type = deserialize_result(
+            result_bytes, with_metadata=True
+        )
+        self.assertEqual(status, "error")
+        self.assertEqual(tid, "task_big_tb_retry")
+        self.assertEqual(err_type, "CustomTransientError")
+        self.assertTrue(retryable)
+        self.assertIn("traceback truncated to fit UDP payload limit", value)
+
+    async def test_e2e_udp_oversized_traceback_returns_valid_error_response(self):
+        """Live UDP worker returns valid error response when user exception traceback exceeds MAX_PAYLOAD_BYTES."""
+        async with AsyncUDPClient(
+            server_host="127.0.0.1", server_port=self.port, timeout=3.0
+        ) as client:
+            tid = await client.send_task(
+                raise_oversized_retryable_error, task_id="task_e2e_big_tb"
+            )
+            res = await client.receive_task_result(task_id=tid, with_metadata=True)
+
+        self.assertEqual(res.status, "error")
+        self.assertEqual(res.task_id, "task_e2e_big_tb")
+        self.assertEqual(res.error_type, "CustomTransientError")
+        self.assertTrue(res.retryable)
+        self.assertIn("traceback truncated to fit UDP payload limit", str(res.value))
 
 
 if __name__ == "__main__":

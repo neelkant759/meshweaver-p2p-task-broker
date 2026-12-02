@@ -412,11 +412,10 @@ class TestUDPSecurityIntegration(unittest.IsolatedAsyncioTestCase):
                 loop = asyncio.get_running_loop()
                 await loop.sock_sendto(unsigned_client.sock, raw_payload, ("127.0.0.1", server_port))
 
-                # Wait for rejection response
-                resp, _ = await loop.sock_recvfrom(unsigned_client.sock, 4096)
-                self.assertTrue(is_signed_payload(resp))
-                unpacked = verify_and_unpack_payload(resp, self.secret_key)
-                status, val = deserialize_result(unpacked)
+                # Wait for unsigned error-only rejection response (accessible to clients without secret_key)
+                resp, _ = await loop.sock_recvfrom(unsigned_client.sock, 65535)
+                self.assertFalse(is_signed_payload(resp))
+                status, val = deserialize_result(resp)
                 self.assertEqual(status, "error")
                 self.assertIn("Cryptographic signature required", str(val))
 
@@ -500,6 +499,335 @@ class TestUDPSecurityIntegration(unittest.IsolatedAsyncioTestCase):
             status, val = deserialize_result(unpacked)
             self.assertEqual(status, "error")
             self.assertIn("Security Error", str(val))
+        finally:
+            server_task.cancel()
+            await asyncio.gather(server_task, return_exceptions=True)
+
+    async def test_invalid_hmac_signature_preserves_task_id_in_rejection(self) -> None:
+        """Invalid HMAC signature rejection preserves task_id, error_type, and never executes."""
+        side_effects: list = []
+        temp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        temp_sock.bind(("127.0.0.1", 0))
+        server_port = temp_sock.getsockname()[1]
+        temp_sock.close()
+
+        server_task = asyncio.create_task(
+            run_server(
+                host="127.0.0.1",
+                port=server_port,
+                task_registry=self.registry,
+                secret_key=self.secret_key,
+                enforce_signatures=True,
+            )
+        )
+        await asyncio.sleep(0.15)
+
+        try:
+            raw_payload = serialize_task(
+                sample_with_side_effect,
+                args=(side_effects,),
+                task_id="task_invalid_hmac_preserve",
+            )
+            signed_payload = sign_payload(raw_payload, b"wrong-signing-key")
+
+            loop = asyncio.get_running_loop()
+            client_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            client_sock.setblocking(False)
+            await loop.sock_sendto(client_sock, signed_payload, ("127.0.0.1", server_port))
+
+            data, _ = await asyncio.wait_for(loop.sock_recvfrom(client_sock, 65535), timeout=3.0)
+            client_sock.close()
+
+            self.assertTrue(is_signed_payload(data))
+            unpacked = verify_and_unpack_payload(data, self.secret_key)
+            status, val, tid, retryable, err_type = deserialize_result(unpacked, with_metadata=True)
+            self.assertEqual(status, "error")
+            self.assertEqual(tid, "task_invalid_hmac_preserve")
+            self.assertEqual(err_type, "InvalidSignatureError")
+            self.assertFalse(retryable)
+            self.assertIn("Security Error", str(val))
+            self.assertEqual(side_effects, [])
+        finally:
+            server_task.cancel()
+            await asyncio.gather(server_task, return_exceptions=True)
+
+    async def test_missing_signature_preserves_task_id_in_rejection(self) -> None:
+        """Unsigned task rejected under enforce_signatures=True preserves task_id and never executes."""
+        side_effects: list = []
+        temp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        temp_sock.bind(("127.0.0.1", 0))
+        server_port = temp_sock.getsockname()[1]
+        temp_sock.close()
+
+        server_task = asyncio.create_task(
+            run_server(
+                host="127.0.0.1",
+                port=server_port,
+                task_registry=self.registry,
+                secret_key=self.secret_key,
+                enforce_signatures=True,
+            )
+        )
+        await asyncio.sleep(0.15)
+
+        try:
+            raw_payload = serialize_task(
+                sample_with_side_effect,
+                args=(side_effects,),
+                task_id="task_missing_sig_preserve",
+            )
+
+            loop = asyncio.get_running_loop()
+            client_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            client_sock.setblocking(False)
+            await loop.sock_sendto(client_sock, raw_payload, ("127.0.0.1", server_port))
+
+            data, _ = await asyncio.wait_for(loop.sock_recvfrom(client_sock, 65535), timeout=3.0)
+            client_sock.close()
+
+            self.assertFalse(is_signed_payload(data))
+            status, val, tid, retryable, err_type = deserialize_result(data, with_metadata=True)
+            self.assertEqual(status, "error")
+            self.assertEqual(tid, "task_missing_sig_preserve")
+            self.assertEqual(err_type, "MissingSignatureError")
+            self.assertFalse(retryable)
+            self.assertEqual(side_effects, [])
+        finally:
+            server_task.cancel()
+            await asyncio.gather(server_task, return_exceptions=True)
+
+    async def test_malformed_signed_payload_rejects_safely_with_none_task_id(self) -> None:
+        """Malformed signed payload where task_id cannot be extracted returns safe rejection with task_id=None."""
+        temp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        temp_sock.bind(("127.0.0.1", 0))
+        server_port = temp_sock.getsockname()[1]
+        temp_sock.close()
+
+        server_task = asyncio.create_task(
+            run_server(
+                host="127.0.0.1",
+                port=server_port,
+                task_registry=self.registry,
+                secret_key=self.secret_key,
+                enforce_signatures=True,
+            )
+        )
+        await asyncio.sleep(0.15)
+
+        try:
+            # Signed header + bogus HMAC + corrupt unparseable body
+            malformed = b"MWSTK" + (b"\x00" * 32) + b"not_a_valid_pickle_payload"
+
+            loop = asyncio.get_running_loop()
+            client_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            client_sock.setblocking(False)
+            await loop.sock_sendto(client_sock, malformed, ("127.0.0.1", server_port))
+
+            data, _ = await asyncio.wait_for(loop.sock_recvfrom(client_sock, 65535), timeout=3.0)
+            client_sock.close()
+
+            self.assertTrue(is_signed_payload(data))
+            unpacked = verify_and_unpack_payload(data, self.secret_key)
+            status, val, tid, retryable, err_type = deserialize_result(unpacked, with_metadata=True)
+            self.assertEqual(status, "error")
+            self.assertIsNone(tid)
+            self.assertEqual(err_type, "InvalidSignatureError")
+            self.assertFalse(retryable)
+            self.assertIn("Security Error", str(val))
+        finally:
+            server_task.cancel()
+            await asyncio.gather(server_task, return_exceptions=True)
+
+    async def test_concurrent_requests_route_security_rejection_to_correct_future(self) -> None:
+        """
+        With two concurrent pending tasks on AsyncUDPClient, a security rejection
+        for one task routes to its matching Future without stalling the valid task.
+        """
+        side_effects: list = []
+        temp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        temp_sock.bind(("127.0.0.1", 0))
+        server_port = temp_sock.getsockname()[1]
+        temp_sock.close()
+
+        server_task = asyncio.create_task(
+            run_server(
+                host="127.0.0.1",
+                port=server_port,
+                task_registry=self.registry,
+                secret_key=self.secret_key,
+                enforce_signatures=True,
+            )
+        )
+        await asyncio.sleep(0.15)
+
+        try:
+            async with AsyncUDPClient(
+                server_host="127.0.0.1",
+                server_port=server_port,
+                timeout=3.0,
+                secret_key=self.secret_key,
+                enforce_signatures=True,
+            ) as client:
+                # Task 1: Valid signed request
+                tid_valid = await client.send_task(
+                    sample_multiply, args=(6, 7), task_id="task_concurrent_valid"
+                )
+
+                # Task 2: Register pending future for a task that arrives with an invalid signature
+                tid_rejected = "task_concurrent_rejected"
+                loop = asyncio.get_running_loop()
+                client._pending_tasks[tid_rejected] = loop.create_future()
+                bad_signed = sign_payload(
+                    serialize_task(sample_with_side_effect, args=(side_effects,), task_id=tid_rejected),
+                    b"wrong-key-for-task-2",
+                )
+                await loop.sock_sendto(client.sock, bad_signed, ("127.0.0.1", server_port))
+
+                res_valid, res_rejected = await asyncio.gather(
+                    client.receive_task_result(task_id=tid_valid, with_metadata=True),
+                    client.receive_task_result(task_id=tid_rejected, with_metadata=True),
+                )
+
+                self.assertEqual(res_valid.status, "ok")
+                self.assertEqual(res_valid.value, 42)
+                self.assertEqual(res_valid.task_id, tid_valid)
+
+                self.assertEqual(res_rejected.status, "error")
+                self.assertEqual(res_rejected.task_id, tid_rejected)
+                self.assertEqual(res_rejected.error_type, "InvalidSignatureError")
+                self.assertIn("Security Error", str(res_rejected.value))
+                self.assertEqual(side_effects, [])
+                self.assertEqual(len(client._pending_tasks), 0)
+        finally:
+            server_task.cancel()
+            await asyncio.gather(server_task, return_exceptions=True)
+
+    def test_peek_task_id_never_unpickles_unauthenticated_legacy_payload(self) -> None:
+        """
+        peek_task_id() must never invoke pickle.loads() on unauthenticated payloads
+        lacking the versioned HDR\\x01 binary header.
+        """
+        import pickle
+        from serializer import TASK_MAGIC_PREFIX, deserialize_task, peek_task_id
+
+        class ExploitPayload:
+            def __reduce__(self):
+                return (eval, ("(_ for _ in ()).throw(AssertionError('pickle.loads executed!'))",))
+
+        malicious_legacy = TASK_MAGIC_PREFIX + pickle.dumps(
+            {"type": "task", "task_id": "forged", "boom": ExploitPayload()}
+        )
+        # Must return None without invoking pickle.loads / eval!
+        self.assertIsNone(peek_task_id(malicious_legacy))
+
+        # Malformed binary headers must return None in peek_task_id and raise ValueError in deserialize_task
+        truncated_hdr = TASK_MAGIC_PREFIX + b"HDR\x01\x00\x10short"
+        self.assertIsNone(peek_task_id(truncated_hdr))
+        with self.assertRaises(ValueError):
+            deserialize_task(truncated_hdr)
+
+        invalid_utf8_hdr = TASK_MAGIC_PREFIX + b"HDR\x01\x00\x02\xff\xfe" + b"body"
+        self.assertIsNone(peek_task_id(invalid_utf8_hdr))
+        with self.assertRaises(ValueError):
+            deserialize_task(invalid_utf8_hdr)
+
+    async def test_client_without_secret_key_receives_clear_rejection_via_async_client(self) -> None:
+        """
+        A client with secret_key=None sending an unsigned task to a server with
+        enforce_signatures=True receives a clear MissingSignatureError via AsyncUDPClient
+        without hanging or disabling signature verification on signed responses.
+        """
+        side_effects: list = []
+        temp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        temp_sock.bind(("127.0.0.1", 0))
+        server_port = temp_sock.getsockname()[1]
+        temp_sock.close()
+
+        server_task = asyncio.create_task(
+            run_server(
+                host="127.0.0.1",
+                port=server_port,
+                task_registry=self.registry,
+                secret_key=self.secret_key,
+                enforce_signatures=True,
+            )
+        )
+        await asyncio.sleep(0.15)
+
+        try:
+            async with AsyncUDPClient(
+                server_host="127.0.0.1",
+                server_port=server_port,
+                timeout=2.0,
+                secret_key=None,
+                enforce_signatures=False,
+            ) as client:
+                tid = await client.send_task(
+                    sample_with_side_effect,
+                    args=(side_effects,),
+                    task_id="task_no_key_client_01",
+                )
+                res = await client.receive_task_result(task_id=tid, with_metadata=True)
+
+            self.assertEqual(res.status, "error")
+            self.assertEqual(res.task_id, "task_no_key_client_01")
+            self.assertEqual(res.error_type, "MissingSignatureError")
+            self.assertFalse(res.retryable)
+            self.assertIn("Cryptographic signature required", str(res.value))
+            self.assertEqual(side_effects, [])
+        finally:
+            server_task.cancel()
+            await asyncio.gather(server_task, return_exceptions=True)
+
+    async def test_forged_task_id_in_unauthenticated_packet_never_executes(self) -> None:
+        """Forged task_id in an unauthenticated/tampered signed packet is rejected and never executes."""
+        side_effects: list = []
+        temp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        temp_sock.bind(("127.0.0.1", 0))
+        server_port = temp_sock.getsockname()[1]
+        temp_sock.close()
+
+        server_task = asyncio.create_task(
+            run_server(
+                host="127.0.0.1",
+                port=server_port,
+                task_registry=self.registry,
+                secret_key=self.secret_key,
+                enforce_signatures=True,
+            )
+        )
+        await asyncio.sleep(0.15)
+
+        try:
+            # Validly signed payload, then replace task_id in the binary header (tampering!)
+            raw_payload = serialize_task(
+                sample_with_side_effect,
+                args=(side_effects,),
+                task_id="task_legit_id_0001",
+            )
+            tampered_raw = raw_payload.replace(b"task_legit_id_0001", b"task_forged_id_999")
+            # Keep original HMAC computed over untampered raw_payload
+            orig_hmac = sign_payload(raw_payload, self.secret_key)[:37]
+            forged_packet = orig_hmac + tampered_raw
+
+            async with AsyncUDPClient(
+                server_host="127.0.0.1",
+                server_port=server_port,
+                timeout=2.0,
+                secret_key=self.secret_key,
+                enforce_signatures=True,
+            ) as client:
+                loop = asyncio.get_running_loop()
+                client._pending_tasks["task_forged_id_999"] = loop.create_future()
+                await loop.sock_sendto(client.sock, forged_packet, ("127.0.0.1", server_port))
+                res = await client.receive_task_result(
+                    task_id="task_forged_id_999", with_metadata=True
+                )
+
+            self.assertEqual(res.status, "error")
+            self.assertEqual(res.task_id, "task_forged_id_999")
+            self.assertEqual(res.error_type, "InvalidSignatureError")
+            self.assertEqual(side_effects, [])
         finally:
             server_task.cancel()
             await asyncio.gather(server_task, return_exceptions=True)

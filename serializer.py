@@ -30,7 +30,8 @@ Result structure:
 from __future__ import annotations
 
 import pickle
-from typing import Any, Callable, Dict, Tuple
+import struct
+from typing import Any, Callable, Dict, Optional, Tuple
 
 import cloudpickle
 
@@ -38,9 +39,62 @@ import cloudpickle
 # a serialized task packet from a plain text PING or error message.
 TASK_MAGIC_PREFIX: bytes = b"\x4d\x57\x54\x4b"   # "MWTK" in ASCII
 RESULT_MAGIC_PREFIX: bytes = b"\x4d\x57\x52\x53"  # "MWRS"
+HEADER_MAGIC: bytes = b"HDR\x01"                 # Version 1 binary metadata header
 
 # Safety cap: UDP practical safe payload size (stays well below 65507 byte hard limit).
 MAX_PAYLOAD_BYTES: int = 60_000
+
+
+def _pack_task_id_header(task_id: Optional[str]) -> bytes:
+    """
+    Encode an optional task_id into a fixed versioned binary header:
+      [HEADER_MAGIC: 4B] [task_id_len: 2B uint16] [task_id_utf8: NB]
+    """
+    if task_id is None:
+        return HEADER_MAGIC + b"\x00\x00"
+    if not isinstance(task_id, str):
+        raise TypeError(f"task_id must be a str or None, got {type(task_id).__name__!r}.")
+    tid_bytes = task_id.encode("utf-8")
+    if len(tid_bytes) > 65535:
+        raise ValueError(
+            f"task_id UTF-8 length ({len(tid_bytes)} bytes) exceeds 65,535-byte header limit."
+        )
+    return HEADER_MAGIC + struct.pack("!H", len(tid_bytes)) + tid_bytes
+
+
+def _unpack_task_id_header(raw: bytes) -> Tuple[Optional[str], bytes, bool]:
+    """
+    Parse a versioned binary task_id header if present.
+
+    Returns:
+        Tuple of (task_id, remaining_body_bytes, has_header).
+        If the payload uses the legacy v1 format (no HEADER_MAGIC), returns
+        (None, raw, False).
+
+    Raises:
+        ValueError: If HEADER_MAGIC is present but the header is truncated or invalid UTF-8.
+    """
+    if not raw.startswith(HEADER_MAGIC):
+        return None, raw, False
+
+    header_prefix_len = len(HEADER_MAGIC)
+    if len(raw) < header_prefix_len + 2:
+        raise ValueError("Malformed MeshWeaver envelope header: truncated length field.")
+
+    tid_len = struct.unpack("!H", raw[header_prefix_len : header_prefix_len + 2])[0]
+    body_offset = header_prefix_len + 2 + tid_len
+    if len(raw) < body_offset:
+        raise ValueError("Malformed MeshWeaver envelope header: truncated task_id.")
+
+    if tid_len == 0:
+        task_id: Optional[str] = None
+    else:
+        try:
+            task_id = raw[header_prefix_len + 2 : body_offset].decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError("Malformed MeshWeaver envelope header: invalid UTF-8 task_id.") from exc
+
+    return task_id, raw[body_offset:], True
 
 
 # ---------------------------------------------------------------------------
@@ -86,6 +140,7 @@ def serialize_task(
         kwargs = {}
 
     try:
+        header = _pack_task_id_header(task_id)
         task_dict: Dict[str, Any] = {
             "type": "task",
             # cloudpickle handles lambdas, closures, nested functions
@@ -96,10 +151,12 @@ def serialize_task(
             "task_id": task_id,
         }
         raw: bytes = pickle.dumps(task_dict)
+    except (TypeError, ValueError):
+        raise
     except Exception as exc:
         raise RuntimeError(f"Failed to serialize task: {exc}") from exc
 
-    payload: bytes = TASK_MAGIC_PREFIX + raw
+    payload: bytes = TASK_MAGIC_PREFIX + header + raw
 
     if len(payload) > MAX_PAYLOAD_BYTES:
         raise ValueError(
@@ -147,6 +204,8 @@ def deserialize_task(
             "Payload is missing the MeshWeaver task magic prefix. "
             "Ensure the payload was created by serialize_task()."
         )
+
+    header_task_id, raw, has_header = _unpack_task_id_header(raw)
 
     try:
         task_dict = pickle.loads(raw)
@@ -202,6 +261,7 @@ def serialize_result(
         bytes: Magic-prefixed serialized result payload.
 
     Raises:
+        ValueError:   If status is invalid or the resulting payload exceeds MAX_PAYLOAD_BYTES.
         RuntimeError: If serialization fails.
 
     Example:
@@ -212,6 +272,7 @@ def serialize_result(
         raise ValueError(f"status must be 'ok' or 'error', got {status!r}.")
 
     try:
+        header = _pack_task_id_header(task_id)
         result_dict: Dict[str, Any] = {
             "type": "result",
             "status": status,
@@ -221,10 +282,21 @@ def serialize_result(
             "retryable": retryable,
         }
         raw: bytes = pickle.dumps(result_dict)
+    except (TypeError, ValueError):
+        raise
     except Exception as exc:
         raise RuntimeError(f"Failed to serialize result: {exc}") from exc
 
-    return RESULT_MAGIC_PREFIX + raw
+    payload: bytes = RESULT_MAGIC_PREFIX + header + raw
+
+    if len(payload) > MAX_PAYLOAD_BYTES:
+        raise ValueError(
+            f"Serialized result payload is {len(payload):,} bytes, which exceeds "
+            f"the {MAX_PAYLOAD_BYTES:,}-byte UDP transmission limit. "
+            "Consider reducing the result size."
+        )
+
+    return payload
 
 
 def deserialize_result(
@@ -269,6 +341,8 @@ def deserialize_result(
             "Payload is missing the MeshWeaver result magic prefix. "
             "Ensure the payload was created by serialize_result()."
         )
+
+    _, raw, _ = _unpack_task_id_header(raw)
 
     try:
         result_dict = pickle.loads(raw)
@@ -328,15 +402,24 @@ def is_result_payload(data: bytes) -> bool:
     return isinstance(data, (bytes, bytearray)) and data.startswith(RESULT_MAGIC_PREFIX)
 
 
-def peek_task_id(payload: bytes) -> Optional[str]:
+def peek_task_id(
+    payload: bytes,
+    allow_legacy_pickle: bool = False,
+) -> Optional[str]:
     """
-    Quickly extract the embedded task_id from a task or result payload
-    without unpickling the callable function bytecode.
+    Safely extract the embedded task_id from a task or result payload
+    without unpickling the payload body.
 
-    Useful for worker duplicate detection and routing before full deserialization.
+    For v2 envelopes carrying the binary HDR\\x01 header, task_id is read
+    directly from the length-prefixed UTF-8 header with zero pickle.loads() calls.
+    For legacy v1 envelopes without HDR\\x01, returns None unless
+    allow_legacy_pickle=True is explicitly specified (for trusted payloads).
 
     Args:
         payload: Raw bytes from the UDP socket.
+        allow_legacy_pickle: Whether to fall back to pickle.loads() on legacy
+                             envelopes lacking HDR\\x01 (must remain False for
+                             unauthenticated data).
 
     Returns:
         Optional[str]: Extracted task_id, or None if unparseable / missing.
@@ -352,10 +435,21 @@ def peek_task_id(payload: bytes) -> Optional[str]:
     else:
         return None
 
+    if raw.startswith(HEADER_MAGIC):
+        try:
+            task_id, _, _ = _unpack_task_id_header(raw)
+            return task_id
+        except ValueError:
+            return None
+
+    if not allow_legacy_pickle:
+        return None
+
     try:
         data = pickle.loads(raw)
         if isinstance(data, dict):
-            return data.get("task_id")
+            tid = data.get("task_id")
+            return tid if isinstance(tid, str) else None
     except Exception:
         pass
     return None

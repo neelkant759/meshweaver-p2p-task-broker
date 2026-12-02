@@ -37,8 +37,9 @@ from security import (
 # Default Client Configuration
 DEFAULT_SERVER_HOST: str = "127.0.0.1"
 DEFAULT_SERVER_PORT: int = 8000
+DEFAULT_LOCAL_HOST: Optional[str] = None
 DEFAULT_TIMEOUT: float = 3.0
-BUFFER_SIZE: int = 4096
+BUFFER_SIZE: int = 65535
 
 
 class TaskResult(NamedTuple):
@@ -67,6 +68,9 @@ class AsyncUDPClient:
         server_host (str): IP address of the target UDP server.
         server_port (int): Port of the target UDP server.
         timeout (float): Timeout in seconds when waiting for server responses.
+        local_host (str): Local interface IP address to bind the UDP socket to.
+                          If omitted (None), automatically selects '127.0.0.1' for
+                          loopback targets and '0.0.0.0' for LAN/remote targets.
         sock (socket.socket | None): Non-blocking UDP socket instance.
     """
 
@@ -77,10 +81,22 @@ class AsyncUDPClient:
         timeout: float = DEFAULT_TIMEOUT,
         secret_key: Optional[bytes | str] = None,
         enforce_signatures: bool = False,
+        local_host: Optional[str] = DEFAULT_LOCAL_HOST,
     ) -> None:
+        if local_host is None:
+            resolved_local_host = (
+                "127.0.0.1"
+                if server_host.strip().lower() in ("127.0.0.1", "localhost")
+                else "0.0.0.0"
+            )
+        else:
+            if not isinstance(local_host, str) or not local_host.strip():
+                raise ValueError(f"local_host must be a non-empty IP/hostname string, got {local_host!r}.")
+            resolved_local_host = local_host.strip()
         self.server_host: str = server_host
         self.server_port: int = server_port
         self.timeout: float = timeout
+        self.local_host: str = resolved_local_host
         self.secret_key: Optional[bytes] = (
             secret_key.encode("utf-8") if isinstance(secret_key, str) else secret_key
         )
@@ -106,7 +122,7 @@ class AsyncUDPClient:
             self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             # Set socket to non-blocking mode for asyncio event loop integration
             self.sock.setblocking(False)
-            self.sock.bind(("127.0.0.1", 0))
+            self.sock.bind((self.local_host, 0))
             self._is_open = True
             self._pending_tasks.clear()
             self._text_response_queue = asyncio.Queue()
@@ -350,7 +366,7 @@ class AsyncUDPClient:
 
         Raises:
             RuntimeError: If the socket is not initialized.
-            ValueError:   If the payload exceeds the UDP size limit.
+            ValueError:   If task_id is already pending or payload exceeds the UDP size limit.
             OSError:      If transmission fails.
         """
         if not self._is_open or not self.sock:
@@ -362,11 +378,17 @@ class AsyncUDPClient:
         if task_id is None:
             task_id = f"task_{uuid.uuid4().hex[:12]}"
 
+        if task_id in self._pending_tasks:
+            raise ValueError(
+                f"Task ID {task_id!r} is already pending in AsyncUDPClient. "
+                "Await or cancel the existing request before reusing the same task_id."
+            )
+
         self._last_task_id = task_id
 
         # Register pending future before sending to prevent race conditions
         loop = asyncio.get_running_loop()
-        fut: asyncio.Future[Tuple[str, Any]] = loop.create_future()
+        fut: asyncio.Future[Any] = loop.create_future()
         self._pending_tasks[task_id] = fut
         self._ensure_listener()
 
@@ -376,8 +398,9 @@ class AsyncUDPClient:
         try:
             payload = serialize_task(func, args=args, kwargs=kwargs, task_id=task_id)
         except (TypeError, ValueError, RuntimeError) as exc:
-            # Safeguard 3: Clean up if serialization fails
-            self._pending_tasks.pop(task_id, None)
+            # Safeguard 3: Clean up only this request's Future if serialization fails
+            if self._pending_tasks.get(task_id) is fut:
+                self._pending_tasks.pop(task_id, None)
             print(f"[Client Error] Task serialization failed: {exc}")
             raise
 
@@ -388,8 +411,9 @@ class AsyncUDPClient:
         try:
             await loop.sock_sendto(self.sock, payload, (self.server_host, self.server_port))
         except Exception as err:
-            # Safeguard 3: Clean up if transmission fails
-            self._pending_tasks.pop(task_id, None)
+            # Safeguard 3: Clean up only this request's Future if transmission fails
+            if self._pending_tasks.get(task_id) is fut:
+                self._pending_tasks.pop(task_id, None)
             print(f"[Client Error] Failed to send task payload: {err}")
             raise
 
@@ -476,8 +500,9 @@ class AsyncUDPClient:
             print(f"[Client Error] Connection reset waiting for task [{target_task_id}] result.")
             raise exc
         finally:
-            # Safeguard 3: Clean up pending task record on completion, error, timeout, or cancellation
-            self._pending_tasks.pop(target_task_id, None)
+            # Safeguard 3: Clean up only the Future registered by this request
+            if self._pending_tasks.get(target_task_id) is fut:
+                self._pending_tasks.pop(target_task_id, None)
 
     async def ping(self) -> bool:
         """

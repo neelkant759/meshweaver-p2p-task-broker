@@ -34,6 +34,8 @@ from gossip import GossipEngine, is_gossip_payload
 from task_registry import TaskExecutionRegistry, TaskState
 from security import (
     InvalidSignatureError,
+    MAC_SIZE_BYTES,
+    SIGNED_TASK_MAGIC,
     is_signed_payload,
     sign_payload,
     verify_and_unpack_payload,
@@ -42,7 +44,63 @@ from security import (
 # Default Server Configuration
 DEFAULT_HOST: str = "127.0.0.1"
 DEFAULT_PORT: int = 8000
-BUFFER_SIZE: int = 4096
+BUFFER_SIZE: int = 65535
+
+
+def _safe_peek_task_id(raw_data: bytes) -> Optional[str]:
+    """
+    Safely extract task_id from an unsigned or signed task datagram using
+    peek_task_id() without deserializing the callable function bytecode.
+    Returns None if malformed or unparseable.
+    """
+    if not isinstance(raw_data, (bytes, bytearray)):
+        return None
+
+    candidate: bytes
+    if is_task_payload(raw_data):
+        candidate = raw_data
+    elif raw_data.startswith(SIGNED_TASK_MAGIC) and len(raw_data) > len(SIGNED_TASK_MAGIC) + MAC_SIZE_BYTES:
+        candidate = raw_data[len(SIGNED_TASK_MAGIC) + MAC_SIZE_BYTES :]
+    else:
+        return None
+
+    tid = peek_task_id(candidate)
+    if isinstance(tid, str) and tid:
+        return tid
+    return None
+
+
+def _build_security_error_response(
+    message: str,
+    raw_data: bytes,
+    error_type: str,
+    secret_key: Optional[bytes | str] = None,
+) -> bytes:
+    """
+    Construct a security rejection result envelope preserving task_id where
+    safely extractable, staying within MAX_PAYLOAD_BYTES, and signing if configured.
+    """
+    task_id = _safe_peek_task_id(raw_data)
+    try:
+        err_resp = serialize_result(
+            message,
+            status="error",
+            task_id=task_id,
+            error_type=error_type,
+            retryable=False,
+        )
+    except ValueError:
+        err_resp = serialize_result(
+            message,
+            status="error",
+            task_id=None,
+            error_type=error_type,
+            retryable=False,
+        )
+
+    if secret_key:
+        err_resp = sign_payload(err_resp, secret_key, is_result=True)
+    return err_resp
 
 
 def create_udp_socket(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> socket.socket:
@@ -123,8 +181,12 @@ async def handle_message(
                 is_request_signed = True
             except InvalidSignatureError as sig_err:
                 print(f"[Server Security Error] Invalid signature from {addr}: {sig_err}")
-                err_resp = serialize_result(f"Security Error: {sig_err}", status="error")
-                err_resp = sign_payload(err_resp, secret_key, is_result=True)
+                err_resp = _build_security_error_response(
+                    f"Security Error: {sig_err}",
+                    data,
+                    error_type="InvalidSignatureError",
+                    secret_key=secret_key,
+                )
                 try:
                     await loop.sock_sendto(sock, err_resp, addr)
                 except OSError:
@@ -132,7 +194,12 @@ async def handle_message(
                 return
         else:
             print(f"[Server Security Error] Received signed task from {addr} but server has no secret_key configured.")
-            err_resp = serialize_result("Security Error: Server has no secret_key to verify signature", status="error")
+            err_resp = _build_security_error_response(
+                "Security Error: Server has no secret_key to verify signature",
+                data,
+                error_type="SecurityError",
+                secret_key=None,
+            )
             try:
                 await loop.sock_sendto(sock, err_resp, addr)
             except OSError:
@@ -140,9 +207,14 @@ async def handle_message(
             return
     elif enforce_signatures and is_task_payload(data):
         print(f"[Server Security Error] Rejected unsigned task payload from {addr} (signatures enforced).")
-        err_resp = serialize_result("Security Error: Cryptographic signature required", status="error")
-        if secret_key:
-            err_resp = sign_payload(err_resp, secret_key, is_result=True)
+        # Send an unsigned error-only rejection so clients without secret_key receive
+        # a clear MissingSignatureError rather than dropping an unverifiable signed packet.
+        err_resp = _build_security_error_response(
+            "Security Error: Cryptographic signature required",
+            data,
+            error_type="MissingSignatureError",
+            secret_key=None,
+        )
         try:
             await loop.sock_sendto(sock, err_resp, addr)
         except OSError:
@@ -172,7 +244,10 @@ async def handle_message(
 
         async def _execute_and_send(task_data: bytes, target_addr: Tuple[str, int]) -> None:
             nonlocal task_registry, secret_key, is_request_signed
-            task_id = peek_task_id(task_data)
+            task_id = peek_task_id(
+                task_data,
+                allow_legacy_pickle=(is_request_signed or not enforce_signatures),
+            )
 
             def _prepare_outgoing(resp_data: bytes) -> bytes:
                 if secret_key and (is_request_signed or enforce_signatures):

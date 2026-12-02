@@ -321,12 +321,20 @@ class TestRouterRetryAndReassignment(unittest.IsolatedAsyncioTestCase):
         # Counter will record both attempts in explicit 'all' mode
         router = TaskRouter(self.gossip_local, max_retries=1, retry_on_remote_error="all")
 
-        with self.assertRaises(RuntimeError):
-            # Both workers fail because the function itself throws
-            await router.dispatch_task(faulty_task, args=("Always fails",))
+        # Both workers fail because the function itself throws; exhausted retries
+        # must return the structured TaskExecutionResponse instead of raising RuntimeError.
+        resp = await router.dispatch_task(
+            faulty_task, args=("Always fails",), task_id="task_legacy_all_exhausted"
+        )
 
         # Both workers were tried (initial + 1 retry)
         self.assertEqual(_exec_count, 2)
+        self.assertEqual(resp.status, "error")
+        self.assertEqual(resp.task_id, "task_legacy_all_exhausted")
+        self.assertEqual(resp.attempts, 2)
+        self.assertEqual(resp.retries, 1)
+        self.assertEqual(resp.executed_by, f"127.0.0.1:{port_b}")
+        self.assertIn("RuntimeError: Always fails", str(resp.result))
 
     async def test_deterministic_zero_division_not_retried_by_default(self):
         """ZeroDivisionError returns immediately on first worker without retrying."""
@@ -411,10 +419,18 @@ class TestRouterRetryAndReassignment(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(resp.attempts, 1)
 
         # Part 2: Explicitly retryable error DOES trigger reassignment to Worker B
+        # and returns structured TaskExecutionResponse when retries are exhausted.
         reset_exec_counter()
-        with self.assertRaises(RuntimeError):
-            await router.dispatch_task(transient_custom_error_task)
+        resp_transient = await router.dispatch_task(
+            transient_custom_error_task, task_id="task_transient_true_01"
+        )
         self.assertEqual(_exec_count, 2)
+        self.assertEqual(resp_transient.status, "error")
+        self.assertEqual(resp_transient.task_id, "task_transient_true_01")
+        self.assertEqual(resp_transient.attempts, 2)
+        self.assertEqual(resp_transient.retries, 1)
+        self.assertEqual(resp_transient.executed_by, f"127.0.0.1:{port_b}")
+        self.assertIn("CustomTransientError", str(resp_transient.result))
 
     async def test_retry_on_remote_error_string_retryable_same_as_true(self):
         """retry_on_remote_error='retryable' behaves identically to True."""
@@ -425,9 +441,15 @@ class TestRouterRetryAndReassignment(unittest.IsolatedAsyncioTestCase):
         self._register_telemetry(id_b, port_b, cpu=10.0)
 
         router = TaskRouter(self.gossip_local, max_retries=1, retry_on_remote_error="retryable")
-        with self.assertRaises(RuntimeError):
-            await router.dispatch_task(transient_custom_error_task)
+        resp = await router.dispatch_task(
+            transient_custom_error_task, task_id="task_transient_str_01"
+        )
         self.assertEqual(_exec_count, 2)
+        self.assertEqual(resp.status, "error")
+        self.assertEqual(resp.task_id, "task_transient_str_01")
+        self.assertEqual(resp.attempts, 2)
+        self.assertEqual(resp.retries, 1)
+        self.assertIn("CustomTransientError", str(resp.result))
 
     async def test_retry_on_remote_error_false_disables_application_retries(self):
         """retry_on_remote_error=False never retries, even if exception has retryable=True."""
@@ -462,6 +484,89 @@ class TestRouterRetryAndReassignment(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(resp.executed_by, f"127.0.0.1:{port_a}")
         self.assertIsNotNone(resp.target_node_id)
         self.assertNotEqual(resp.executed_by, "local")
+
+    async def test_retryable_remote_error_exhausted_returns_structured_response_no_fallback(self):
+        """When all peers return retryable application errors with fallback_to_local=False, return TaskExecutionResponse."""
+        port_a, id_a, _ = await self._start_worker_server()
+        self._register_telemetry(id_a, port_a, cpu=5.0)
+
+        port_b, id_b, _ = await self._start_worker_server()
+        self._register_telemetry(id_b, port_b, cpu=10.0)
+
+        router = TaskRouter(
+            self.gossip_local,
+            fallback_to_local=False,
+            max_retries=1,
+            retry_on_remote_error="retryable",
+        )
+        tid = "task_exhausted_no_fallback"
+        resp = await router.dispatch_task(transient_custom_error_task, task_id=tid)
+
+        self.assertIsInstance(resp, TaskExecutionResponse)
+        self.assertEqual(resp.status, "error")
+        self.assertEqual(resp.task_id, tid)
+        self.assertEqual(_exec_count, 2)
+        self.assertEqual(resp.attempts, 2)
+        self.assertEqual(resp.retries, 1)
+        self.assertEqual(resp.executed_by, f"127.0.0.1:{port_b}")
+        self.assertIn("CustomTransientError", str(resp.result))
+        self.assertIn("Traceback", str(resp.result))
+
+    async def test_retryable_remote_error_exhausted_does_not_trigger_local_fallback(self):
+        """Exhausted retryable application errors must NOT fall back to local execution even when fallback_to_local=True."""
+        port_a, id_a, _ = await self._start_worker_server()
+        self._register_telemetry(id_a, port_a, cpu=5.0)
+
+        port_b, id_b, _ = await self._start_worker_server()
+        self._register_telemetry(id_b, port_b, cpu=10.0)
+
+        router = TaskRouter(
+            self.gossip_local,
+            fallback_to_local=True,
+            max_retries=1,
+            retry_on_remote_error=True,
+        )
+        tid = "task_exhausted_with_fallback_flag"
+        resp = await router.dispatch_task(transient_custom_error_task, task_id=tid)
+
+        self.assertIsInstance(resp, TaskExecutionResponse)
+        self.assertEqual(resp.status, "error")
+        self.assertEqual(resp.task_id, tid)
+        self.assertEqual(_exec_count, 2)
+        self.assertEqual(resp.attempts, 2)
+        self.assertEqual(resp.retries, 1)
+        self.assertEqual(resp.executed_by, f"127.0.0.1:{port_b}")
+        self.assertNotEqual(resp.executed_by, "local")
+        self.assertIsNotNone(resp.target_node_id)
+        self.assertIn("CustomTransientError", str(resp.result))
+
+    async def test_retryable_remote_error_fewer_peers_than_max_retries_returns_response(self):
+        """When fewer peers exist than max_retries, return the last remote error response instead of raising NoPeerAvailableError or running locally."""
+        port_a, id_a, _ = await self._start_worker_server()
+        self._register_telemetry(id_a, port_a, cpu=5.0)
+
+        for fallback in (False, True):
+            with self.subTest(fallback_to_local=fallback):
+                reset_exec_counter()
+                router = TaskRouter(
+                    self.gossip_local,
+                    fallback_to_local=fallback,
+                    max_retries=3,
+                    retry_on_remote_error="retryable",
+                )
+                tid = f"task_fewer_peers_{fallback}"
+                resp = await router.dispatch_task(transient_custom_error_task, task_id=tid)
+
+                self.assertIsInstance(resp, TaskExecutionResponse)
+                self.assertEqual(resp.status, "error")
+                self.assertEqual(resp.task_id, tid)
+                self.assertEqual(_exec_count, 1)
+                self.assertEqual(resp.attempts, 1)
+                self.assertEqual(resp.retries, 0)
+                self.assertEqual(resp.executed_by, f"127.0.0.1:{port_a}")
+                self.assertNotEqual(resp.executed_by, "local")
+                self.assertIn("CustomTransientError", str(resp.result))
+                self.assertIn("Traceback", str(resp.result))
 
     async def test_retry_policy_validation_accepted_values(self):
         """Accepted retry_on_remote_error values: False, True, 'retryable', 'all'."""
