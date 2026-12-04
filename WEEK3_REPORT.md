@@ -81,6 +81,7 @@ Worker nodes maintain an active `TaskExecutionRegistry`:
   - **Completed Duplicates**: When a duplicate arrives after completion, the server re-transmits the cached `result_bytes` directly.
   - **Failed Duplicates**: Replays the cached error payload and ensures subsequent legitimate tasks remain unblocked.
 - **TTL Pruning**: `cleanup_expired(ttl_seconds)` safely removes stale completed/failed records. In `node.py`, the live status loop prunes records older than 300 seconds automatically.
+- **Monotonic Clock Hardening**: `TaskRecord.created_at`, `register_or_wait()`, `complete_task()`, `fail_task()`, and `cleanup_expired()` use `time.monotonic()` instead of `time.time()`, preventing wall-clock / NTP adjustments from prematurely expiring or retaining cached task records. Verified by 4 new deterministic regression tests in `tests/test_task_registry.py` (18 registry tests total; 217/217 full suite tests passing).
 
 ### 4. Fault-Tolerant Automatic Task Retry & Peer Reassignment (`router.py`)
 `TaskRouter.dispatch_task()` implements an intelligent, self-healing dispatch loop:

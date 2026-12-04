@@ -41,7 +41,7 @@ class TaskRecord:
     task_id: str
     state: TaskState
     result_bytes: Optional[bytes] = None
-    created_at: float = field(default_factory=time.time)
+    created_at: float = field(default_factory=time.monotonic)
     completed_at: Optional[float] = None
     waiters: List[asyncio.Future[bytes]] = field(default_factory=list)
 
@@ -95,7 +95,7 @@ class TaskExecutionRegistry:
                 new_record = TaskRecord(
                     task_id=task_id,
                     state=TaskState.RUNNING,
-                    created_at=time.time(),
+                    created_at=time.monotonic(),
                 )
                 self._records[task_id] = new_record
                 return TaskState.RUNNING, None, None
@@ -130,7 +130,7 @@ class TaskExecutionRegistry:
 
             record.state = TaskState.COMPLETED
             record.result_bytes = result_bytes
-            record.completed_at = time.time()
+            record.completed_at = time.monotonic()
             waiters_to_notify = list(record.waiters)
             record.waiters.clear()
 
@@ -157,7 +157,7 @@ class TaskExecutionRegistry:
 
             record.state = TaskState.FAILED
             record.result_bytes = error_bytes
-            record.completed_at = time.time()
+            record.completed_at = time.monotonic()
             waiters_to_notify = list(record.waiters)
             record.waiters.clear()
 
@@ -206,14 +206,14 @@ class TaskExecutionRegistry:
 
         Args:
             ttl_seconds: Max retention time in seconds. Defaults to self.default_ttl.
-            now: Optional reference timestamp. Defaults to time.time().
+            now: Optional reference monotonic timestamp. Defaults to time.monotonic().
 
         Returns:
             int: Number of expired records pruned.
         """
         effective_ttl = ttl_seconds if ttl_seconds is not None else self.default_ttl
         if now is None:
-            now = time.time()
+            now = time.monotonic()
 
         pruned_count = 0
         with self._lock:

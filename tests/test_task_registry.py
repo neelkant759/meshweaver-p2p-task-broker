@@ -182,6 +182,119 @@ class TestTaskExecutionRegistryUnit(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(self.registry.get_record("task_fresh"))
         self.assertIsNotNone(self.registry.get_record("task_in_progress"))
 
+    async def test_monotonic_ttl_expiration_for_completed_and_failed_tasks(self):
+        """Both COMPLETED and FAILED records expire deterministically via time.monotonic()."""
+        from unittest.mock import patch
+
+        mono_now = [500.0]
+        with patch("task_registry.time.monotonic", side_effect=lambda: mono_now[0]):
+            reg = TaskExecutionRegistry(default_ttl=10.0)
+            reg.register_or_wait("task_done")
+            reg.complete_task("task_done", b"ok_bytes")
+
+            reg.register_or_wait("task_err")
+            reg.fail_task("task_err", b"err_bytes")
+
+            reg.register_or_wait("task_running")
+
+            # Just before TTL (9.9s elapsed): nothing expires
+            mono_now[0] = 509.9
+            self.assertEqual(reg.cleanup_expired(), 0)
+            self.assertEqual(reg.total_records(), 3)
+
+            # Exactly at TTL (10.0s elapsed): COMPLETED and FAILED expire, RUNNING stays
+            mono_now[0] = 510.0
+            self.assertEqual(reg.cleanup_expired(), 2)
+            self.assertIsNone(reg.get_record("task_done"))
+            self.assertIsNone(reg.get_record("task_err"))
+            self.assertIsNotNone(reg.get_record("task_running"))
+            self.assertEqual(reg.get_record("task_running").state, TaskState.RUNNING)
+
+    async def test_ttl_expiration_independent_of_wall_clock_jumps(self):
+        """Backward or forward wall-clock (time.time) jumps do not affect TTL expiration."""
+        from unittest.mock import patch
+
+        mono_now = [100.0]
+        wall_now = [1_700_000_000.0]
+
+        with (
+            patch("task_registry.time.monotonic", side_effect=lambda: mono_now[0]),
+            patch("task_registry.time.time", side_effect=lambda: wall_now[0]),
+        ):
+            reg = TaskExecutionRegistry(default_ttl=30.0)
+            reg.register_or_wait("task_ntp_resilient")
+            reg.complete_task("task_ntp_resilient", b"cached_payload")
+
+            # Wall clock jumps forward +3600s (1 hour), monotonic only advances +5s
+            wall_now[0] += 3600.0
+            mono_now[0] = 105.0
+            self.assertEqual(reg.cleanup_expired(), 0)
+            self.assertIsNotNone(reg.get_record("task_ntp_resilient"))
+
+            # Wall clock jumps backward -7200s (2 hours), monotonic reaches +30s
+            wall_now[0] -= 7200.0
+            mono_now[0] = 130.0
+            self.assertEqual(reg.cleanup_expired(), 1)
+            self.assertIsNone(reg.get_record("task_ntp_resilient"))
+
+    async def test_duplicate_protection_resets_after_ttl_expiration(self):
+        """Duplicates replay cached results before TTL, and re-register cleanly after expiration."""
+        from unittest.mock import patch
+
+        mono_now = [10.0]
+        with patch("task_registry.time.monotonic", side_effect=lambda: mono_now[0]):
+            reg = TaskExecutionRegistry(default_ttl=5.0)
+            tid = "task_reexec_after_ttl"
+
+            state1, cached1, _ = reg.register_or_wait(tid)
+            self.assertEqual(state1, TaskState.RUNNING)
+            self.assertIsNone(cached1)
+            reg.complete_task(tid, b"first_result")
+
+            # Before expiration: duplicate receives cached result
+            mono_now[0] = 14.0
+            self.assertEqual(reg.cleanup_expired(), 0)
+            state2, cached2, waiter2 = reg.register_or_wait(tid)
+            self.assertEqual(state2, TaskState.COMPLETED)
+            self.assertEqual(cached2, b"first_result")
+            self.assertIsNone(waiter2)
+
+            # After expiration: record is pruned and next submission owns a fresh execution
+            mono_now[0] = 15.0
+            self.assertEqual(reg.cleanup_expired(), 1)
+            state3, cached3, waiter3 = reg.register_or_wait(tid)
+            self.assertEqual(state3, TaskState.RUNNING)
+            self.assertIsNone(cached3)
+            self.assertIsNone(waiter3)
+
+    async def test_thread_safety_concurrent_register_complete_and_cleanup(self):
+        """Concurrent threads performing register, complete, and cleanup_expired do not race or raise."""
+        import concurrent.futures
+
+        reg = TaskExecutionRegistry(default_ttl=0.0)
+        errors: list[Exception] = []
+
+        def worker(worker_idx: int) -> None:
+            try:
+                for i in range(50):
+                    tid = f"thread_{worker_idx}_task_{i}"
+                    state, _, _ = reg.register_or_wait(tid)
+                    if state == TaskState.RUNNING:
+                        reg.complete_task(tid, b"ok")
+                    if i % 10 == 0:
+                        reg.cleanup_expired()
+            except Exception as exc:
+                errors.append(exc)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+            futures = [pool.submit(worker, idx) for idx in range(6)]
+            for f in futures:
+                f.result()
+
+        self.assertEqual(errors, [])
+        reg.cleanup_expired(ttl_seconds=0.0)
+        self.assertEqual(reg.total_records(), 0)
+
 
 class TestTaskRegistrySocketIntegration(unittest.IsolatedAsyncioTestCase):
     """
