@@ -65,9 +65,13 @@ self._text_response_queue: asyncio.Queue[Tuple[str, Tuple[str, int]]] = asyncio.
   - Plain-text messages (e.g. `PONG`) are placed into `_text_response_queue` for `receive_response()`.
 
 - **Comprehensive Lifecycle Cleanup**:
-  - `send_task()` registers the future before transmission; if serialization or sending fails, the future is promptly removed.
-  - `receive_task_result()` wraps `asyncio.wait_for(fut, timeout=...)` in a `try...finally:` block that removes the `task_id` from `_pending_tasks` unconditionally upon success, exception, timeout, or coroutine cancellation.
+  - `send_task()` rejects duplicate pending `task_id`s with `ValueError` without overwriting active Futures or transmitting a datagram, and registers the Future before transmission; if serialization or sending fails, only that request's Future is removed (`self._pending_tasks.get(task_id) is fut`).
+  - `receive_task_result()` wraps `asyncio.wait_for(fut, timeout=...)` in a `try...finally:` block that performs identity-checked cleanup (`self._pending_tasks.get(target_task_id) is fut`) unconditionally upon success, exception, timeout, or coroutine cancellation.
   - `close()` cancels the listener task and fails all unresolved futures with `ConnectionResetError`.
+- **Socket Error Resilience (`ConnectionResetError` / `OSError`)**:
+  - Previously, a `ConnectionResetError` in `_listen_loop()` failed every pending Future and cleared `_pending_tasks`, which could abort unrelated concurrent requests on an unconnected UDP socket.
+  - Now, `ConnectionResetError` fails fast only when `len(self._pending_tasks) == 1` (preserving fast reassignment in `TaskRouter`); when multiple tasks are pending, unrelated Futures are preserved so healthy concurrent requests complete normally while unreachable requests expire via `TimeoutError`.
+  - Verified by 3 new deterministic regression tests in `tests/test_task_id_matching.py` (`test_connection_reset_with_multiple_pending_tasks_preserves_unrelated_futures`, `test_connection_reset_with_single_pending_task_fails_fast`, `test_transient_oserror_in_listener_preserves_pending_tasks`; 220/220 full suite tests passing).
 
 ### 3. Worker-Side Task Execution Registry & Duplicate Protection (`task_registry.py` & `udp_server.py`)
 Worker nodes maintain an active `TaskExecutionRegistry`:

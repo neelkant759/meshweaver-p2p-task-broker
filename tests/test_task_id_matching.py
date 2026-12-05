@@ -550,6 +550,97 @@ class TestTaskIDDemuxIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertIs(self.client._pending_tasks.get(tid), fut2)
         self.client._pending_tasks.pop(tid, None)
 
+    async def test_connection_reset_with_multiple_pending_tasks_preserves_unrelated_futures(self):
+        """
+        A ConnectionResetError in _listen_loop() when multiple tasks are pending
+        must NOT fail or clear unrelated pending Futures; healthy tasks must still
+        receive their responses while unreachable tasks time out cleanly.
+        """
+        from unittest.mock import patch
+
+        loop = asyncio.get_running_loop()
+        real_sock_recvfrom = loop.sock_recvfrom
+        injected = False
+
+        async def recv_with_single_reset(sock, bufsize):
+            nonlocal injected
+            if not injected:
+                injected = True
+                raise ConnectionResetError("Simulated ICMP port unreachable")
+            return await real_sock_recvfrom(sock, bufsize)
+
+        tid_unanswered = "tid_reset_unanswered"
+        tid_healthy = "tid_reset_healthy"
+        self.client._pending_tasks[tid_unanswered] = loop.create_future()
+
+        with patch.object(loop, "sock_recvfrom", side_effect=recv_with_single_reset):
+            await self.client.send_task(add_numbers, args=(15, 20), task_id=tid_healthy)
+
+            healthy_res = await self.client.receive_task_result(
+                task_id=tid_healthy, timeout=2.0, with_metadata=True
+            )
+            self.assertEqual(healthy_res.status, "ok")
+            self.assertEqual(healthy_res.value, 35)
+            self.assertEqual(healthy_res.task_id, tid_healthy)
+
+            # Unanswered task was preserved until its own timeout expired
+            self.assertIn(tid_unanswered, self.client._pending_tasks)
+            with self.assertRaises(TimeoutError):
+                await self.client.receive_task_result(task_id=tid_unanswered, timeout=0.05)
+
+        self.assertEqual(len(self.client._pending_tasks), 0)
+
+    async def test_connection_reset_with_single_pending_task_fails_fast(self):
+        """
+        When exactly one task is pending, ConnectionResetError fails that sole
+        Future immediately and cleans up _pending_tasks without leaking.
+        """
+        from unittest.mock import patch
+
+        loop = asyncio.get_running_loop()
+        tid = "tid_single_reset_fast_fail"
+        self.client._pending_tasks[tid] = loop.create_future()
+
+        with patch.object(
+            loop,
+            "sock_recvfrom",
+            side_effect=ConnectionResetError("Simulated single-peer port unreachable"),
+        ):
+            with self.assertRaises(ConnectionResetError):
+                await self.client.receive_task_result(task_id=tid, timeout=2.0)
+
+        self.assertEqual(len(self.client._pending_tasks), 0)
+
+    async def test_transient_oserror_in_listener_preserves_pending_tasks(self):
+        """
+        A transient OSError in _listen_loop() logs and recovers without dropping
+        pending task Futures.
+        """
+        from unittest.mock import patch
+
+        loop = asyncio.get_running_loop()
+        real_sock_recvfrom = loop.sock_recvfrom
+        injected = False
+
+        async def recv_with_single_oserror(sock, bufsize):
+            nonlocal injected
+            if not injected:
+                injected = True
+                raise OSError("Simulated transient socket error")
+            return await real_sock_recvfrom(sock, bufsize)
+
+        tid = "tid_transient_oserror"
+        with patch.object(loop, "sock_recvfrom", side_effect=recv_with_single_oserror):
+            await self.client.send_task(add_numbers, args=(9, 11), task_id=tid)
+            res = await self.client.receive_task_result(
+                task_id=tid, timeout=2.0, with_metadata=True
+            )
+
+        self.assertEqual(res.status, "ok")
+        self.assertEqual(res.value, 20)
+        self.assertEqual(res.task_id, tid)
+        self.assertEqual(len(self.client._pending_tasks), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

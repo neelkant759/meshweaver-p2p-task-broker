@@ -267,11 +267,19 @@ class AsyncUDPClient:
             except asyncio.CancelledError:
                 break
             except ConnectionResetError as reset_err:
-                # ICMP port unreachable notification on loopback
-                for tid, fut in list(self._pending_tasks.items()):
+                # ICMP port unreachable notification on loopback.
+                # An unconnected UDP socket cannot attribute sock_recvfrom ICMP
+                # errors to a specific task_id; only fail-fast when a single task
+                # is pending so unrelated concurrent tasks are protected.
+                if len(self._pending_tasks) == 1:
+                    _, fut = next(iter(self._pending_tasks.items()))
                     if not fut.done():
                         fut.set_exception(reset_err)
-                self._pending_tasks.clear()
+                elif len(self._pending_tasks) > 1:
+                    print(
+                        f"[Client Warning] ConnectionResetError received with "
+                        f"{len(self._pending_tasks)} tasks pending; preserving unrelated pending tasks."
+                    )
                 await asyncio.sleep(0.02)
             except OSError as err:
                 if not self._is_open:
