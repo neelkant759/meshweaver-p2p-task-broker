@@ -1,0 +1,280 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MeshWeaver — P2P Async Task Broker Dashboard</title>
+  <link
+    href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css"
+    rel="stylesheet"
+  />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body class="bg-light">
+  <nav class="navbar navbar-expand-lg navbar-dark bg-dark border-bottom border-secondary sticky-top">
+    <div class="container-fluid px-4">
+      <span class="navbar-brand fw-semibold">
+        <span class="badge bg-primary me-2">P2P</span>MeshWeaver Dashboard
+      </span>
+      <div class="d-flex align-items-center gap-3 text-light small">
+        <span id="coord-endpoint" class="text-secondary">Coordinator: --</span>
+        <div class="form-check form-switch mb-0">
+          <input class="form-check-input" type="checkbox" id="auto-refresh-toggle" checked />
+          <label class="form-check-label" for="auto-refresh-toggle">Auto-refresh (2s)</label>
+        </div>
+        <button class="btn btn-sm btn-outline-light" id="refresh-now-btn">Refresh</button>
+      </div>
+    </div>
+  </nav>
+
+  <main class="container-fluid px-4 py-4">
+    <!-- Global Alert Banner -->
+    <div id="alert-banner" class="alert d-none mb-3" role="alert"></div>
+
+    <!-- Overview Cards -->
+    <section class="row g-3 mb-4">
+      <div class="col-6 col-md-4 col-xl">
+        <div class="card stat-card shadow-sm h-100">
+          <div class="card-body">
+            <div class="text-muted small text-uppercase">Total Nodes</div>
+            <div id="stat-total-nodes" class="fs-3 fw-bold">0</div>
+          </div>
+        </div>
+      </div>
+      <div class="col-6 col-md-4 col-xl">
+        <div class="card stat-card shadow-sm h-100 border-success-subtle">
+          <div class="card-body">
+            <div class="text-muted small text-uppercase">Active Nodes</div>
+            <div id="stat-active-nodes" class="fs-3 fw-bold text-success">0</div>
+          </div>
+        </div>
+      </div>
+      <div class="col-6 col-md-4 col-xl">
+        <div class="card stat-card shadow-sm h-100">
+          <div class="card-body">
+            <div class="text-muted small text-uppercase">Discovered Peers</div>
+            <div id="stat-dht-peers" class="fs-3 fw-bold text-primary">0</div>
+          </div>
+        </div>
+      </div>
+      <div class="col-6 col-md-4 col-xl">
+        <div class="card stat-card shadow-sm h-100">
+          <div class="card-body">
+            <div class="text-muted small text-uppercase">Submitted Tasks</div>
+            <div id="stat-submitted-tasks" class="fs-3 fw-bold">0</div>
+          </div>
+        </div>
+      </div>
+      <div class="col-6 col-md-4 col-xl">
+        <div class="card stat-card shadow-sm h-100">
+          <div class="card-body">
+            <div class="text-muted small text-uppercase">Completed</div>
+            <div id="stat-completed-tasks" class="fs-3 fw-bold text-success">0</div>
+          </div>
+        </div>
+      </div>
+      <div class="col-6 col-md-4 col-xl">
+        <div class="card stat-card shadow-sm h-100">
+          <div class="card-body">
+            <div class="text-muted small text-uppercase">Failed</div>
+            <div id="stat-failed-tasks" class="fs-3 fw-bold text-danger">0</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Node Management + Resource Monitoring -->
+    <section class="row g-4 mb-4">
+      <!-- Node Management & DHT Peers -->
+      <div class="col-lg-6">
+        <div class="card shadow-sm h-100">
+          <div class="card-header bg-white fw-semibold d-flex justify-content-between align-items-center">
+            <span>Node Management &amp; DHT Network</span>
+          </div>
+          <div class="card-body">
+            <form id="start-node-form" class="row g-2 align-items-end mb-3">
+              <div class="col-sm-4">
+                <label for="node-port-input" class="form-label small mb-1">UDP Port (0 = auto)</label>
+                <input type="number" class="form-control form-control-sm" id="node-port-input" value="0" min="0" max="65535" />
+              </div>
+              <div class="col-sm-5">
+                <label for="node-bootstrap-input" class="form-label small mb-1">Bootstrap (optional IP:PORT)</label>
+                <input type="text" class="form-control form-control-sm" id="node-bootstrap-input" placeholder="Defaults to coordinator" />
+              </div>
+              <div class="col-sm-3 d-grid">
+                <button type="submit" class="btn btn-sm btn-primary">Start Worker</button>
+              </div>
+            </form>
+
+            <h6 class="text-muted small text-uppercase mt-3">Managed Nodes</h6>
+            <div class="table-responsive mb-3">
+              <table class="table table-sm table-hover align-middle mb-0">
+                <thead class="table-light">
+                  <tr>
+                    <th>Node ID</th>
+                    <th>Endpoint</th>
+                    <th>Role</th>
+                    <th>Status</th>
+                    <th>CPU / RAM</th>
+                    <th>Action</th>
+                  </tr>
+                </thead>
+                <tbody id="managed-nodes-tbody"></tbody>
+              </table>
+            </div>
+
+            <h6 class="text-muted small text-uppercase mt-3">Discovered DHT Peers (Routing Table)</h6>
+            <div class="table-responsive">
+              <table class="table table-sm table-hover align-middle mb-0">
+                <thead class="table-light">
+                  <tr>
+                    <th>Peer Node ID</th>
+                    <th>Endpoint</th>
+                    <th>CPU %</th>
+                    <th>Free RAM</th>
+                    <th>Last Seen</th>
+                  </tr>
+                </thead>
+                <tbody id="dht-peers-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Gossip Resource Monitoring (Chart.js) -->
+      <div class="col-lg-6">
+        <div class="card shadow-sm h-100">
+          <div class="card-header bg-white fw-semibold d-flex justify-content-between align-items-center">
+            <span>Gossip Resource Telemetry (CPU &amp; RAM)</span>
+            <span id="telemetry-summary" class="small text-muted">Waiting for telemetry...</span>
+          </div>
+          <div class="card-body">
+            <div class="chart-container mb-3">
+              <canvas id="cpu-ram-chart"></canvas>
+            </div>
+            <h6 class="text-muted small text-uppercase">Remote Peer Gossip Snapshots</h6>
+            <div class="table-responsive">
+              <table class="table table-sm table-hover align-middle mb-0">
+                <thead class="table-light">
+                  <tr>
+                    <th>Peer</th>
+                    <th>Node ID</th>
+                    <th>CPU %</th>
+                    <th>RAM Used / Total</th>
+                    <th>Age</th>
+                  </tr>
+                </thead>
+                <tbody id="gossip-peers-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Task Submission + Results & History -->
+    <section class="row g-4 mb-4">
+      <div class="col-lg-4">
+        <div class="card shadow-sm h-100">
+          <div class="card-header bg-white fw-semibold">Submit Allowlisted Task</div>
+          <div class="card-body">
+            <form id="submit-task-form">
+              <div class="mb-2">
+                <label for="task-select" class="form-label small mb-1">Task</label>
+                <select id="task-select" class="form-select form-select-sm"></select>
+                <div id="task-description" class="form-text small"></div>
+              </div>
+              <div class="mb-2">
+                <label for="task-params-input" class="form-label small mb-1">Parameters (JSON)</label>
+                <textarea id="task-params-input" class="form-control form-control-sm font-monospace" rows="4"></textarea>
+              </div>
+              <div class="row g-2 mb-2">
+                <div class="col-6">
+                  <label for="task-retry-policy" class="form-label small mb-1">Remote Error Policy</label>
+                  <select id="task-retry-policy" class="form-select form-select-sm">
+                    <option value="false" selected>False (Fast-Fail)</option>
+                    <option value="retryable">"retryable" (Transient Only)</option>
+                    <option value="true">True (Transient Only)</option>
+                    <option value="all">"all" (Legacy All)</option>
+                  </select>
+                </div>
+                <div class="col-3">
+                  <label for="task-max-retries" class="form-label small mb-1">Max Retries</label>
+                  <input type="number" id="task-max-retries" class="form-control form-control-sm" value="1" min="0" max="10" />
+                </div>
+                <div class="col-3">
+                  <label for="task-timeout" class="form-label small mb-1">Timeout (s)</label>
+                  <input type="number" id="task-timeout" class="form-control form-control-sm" value="5" min="0.5" max="30" step="0.5" />
+                </div>
+              </div>
+              <div class="form-check mb-3">
+                <input class="form-check-input" type="checkbox" id="task-fallback-local" />
+                <label class="form-check-label small" for="task-fallback-local">
+                  Fallback to local execution if all remote peers fail
+                </label>
+              </div>
+              <div class="d-grid">
+                <button type="submit" class="btn btn-primary btn-sm" id="submit-task-btn">Dispatch via TaskRouter</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      </div>
+
+      <div class="col-lg-8">
+        <div class="card shadow-sm h-100">
+          <div class="card-header bg-white fw-semibold d-flex justify-content-between align-items-center">
+            <span>Task Execution Status &amp; History</span>
+            <span id="running-tasks-badge" class="badge bg-secondary">0 running</span>
+          </div>
+          <div class="card-body">
+            <h6 class="text-muted small text-uppercase">Currently Running</h6>
+            <div class="table-responsive mb-3">
+              <table class="table table-sm align-middle mb-0">
+                <thead class="table-light">
+                  <tr>
+                    <th>Task ID</th>
+                    <th>Task</th>
+                    <th>Status</th>
+                    <th>Started</th>
+                  </tr>
+                </thead>
+                <tbody id="running-tasks-tbody"></tbody>
+              </table>
+            </div>
+
+            <h6 class="text-muted small text-uppercase">Completed / Historical Tasks</h6>
+            <div class="table-responsive task-history-scroll">
+              <table class="table table-sm table-hover align-middle mb-0">
+                <thead class="table-light">
+                  <tr>
+                    <th>Task ID</th>
+                    <th>Task</th>
+                    <th>Status</th>
+                    <th>Executed By</th>
+                    <th>RTT / Retries</th>
+                    <th>Result / Error</th>
+                  </tr>
+                </thead>
+                <tbody id="task-history-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Execution Logs -->
+    <section class="card shadow-sm">
+      <div class="card-header bg-white fw-semibold">Execution &amp; Router Logs</div>
+      <div class="card-body p-0">
+        <div id="logs-container" class="logs-box font-monospace small p-3"></div>
+      </div>
+    </section>
+  </main>
+
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"></script>
+  <script src="/static/app.js"></script>
+</body>
+</html>
