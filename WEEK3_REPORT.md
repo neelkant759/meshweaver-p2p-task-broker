@@ -51,15 +51,15 @@
 ### 2. Response Demultiplexing & Concurrency Safety (`udp_client.py`)
 Each `AsyncUDPClient` manages:
 ```python
-self._pending_tasks: Dict[str, asyncio.Future[Tuple[str, Any]]] = {}
+self._pending_tasks: Dict[str, asyncio.Future[Any]] = {}
 self._listener_task: Optional[asyncio.Task] = None
 self._text_response_queue: asyncio.Queue[Tuple[str, Tuple[str, int]]] = asyncio.Queue()
 ```
 
 - **Single Background Listener (`_listen_loop`)**:
   - Exactly one asyncio reader task listens on `self.sock`.
-  - When a `RESULT` datagram arrives, it unpacks `status, value, task_id = deserialize_result(raw, with_task_id=True)`.
-  - If `task_id in self._pending_tasks`: resolves `future.set_result((status, value))`.
+  - When a `RESULT` datagram arrives, it unpacks `status, value, task_id, retryable, error_type = deserialize_result(payload_to_process, with_metadata=True)` and wraps it in a `TaskResult` namedtuple.
+  - If `task_id in self._pending_tasks`: resolves `future.set_result(result_obj)`.
   - If `task_id is None` (legacy packet): accepts only if `len(self._pending_tasks) == 1`; drops if multiple tasks are pending to prevent cross-talk.
   - If `task_id` is unknown, duplicate, or late: safely dropped without crashing the listener or affecting other tasks.
   - Plain-text messages (e.g. `PONG`) are placed into `_text_response_queue` for `receive_response()`.
@@ -70,8 +70,9 @@ self._text_response_queue: asyncio.Queue[Tuple[str, Tuple[str, int]]] = asyncio.
   - `close()` cancels the listener task and fails all unresolved futures with `ConnectionResetError`.
 - **Socket Error Resilience (`ConnectionResetError` / `OSError`)**:
   - Previously, a `ConnectionResetError` in `_listen_loop()` failed every pending Future and cleared `_pending_tasks`, which could abort unrelated concurrent requests on an unconnected UDP socket.
-  - Now, `ConnectionResetError` fails fast only when `len(self._pending_tasks) == 1` (preserving fast reassignment in `TaskRouter`); when multiple tasks are pending, unrelated Futures are preserved so healthy concurrent requests complete normally while unreachable requests expire via `TimeoutError`.
-  - Verified by 3 new deterministic regression tests in `tests/test_task_id_matching.py` (`test_connection_reset_with_multiple_pending_tasks_preserves_unrelated_futures`, `test_connection_reset_with_single_pending_task_fails_fast`, `test_transient_oserror_in_listener_preserves_pending_tasks`; 220/220 full suite tests passing).
+  - Now, `ConnectionResetError` fails fast only when `len(self._pending_tasks) == 1` (preserving fast reassignment in `TaskRouter`) and keeps `_listen_loop()` alive for subsequent requests; when multiple tasks are pending, unrelated Futures are preserved so healthy concurrent requests complete normally while unreachable requests expire via `TimeoutError`.
+  - **Known Limitation**: On an unconnected `SOCK_DGRAM` socket with multiple (`> 1`) concurrent pending tasks on a single `AsyncUDPClient` instance, an unreachable task waits for its configured `timeout` (`TimeoutError`) rather than failing fast on `ConnectionResetError` because the OS does not expose which destination triggered the ICMP error. `TaskRouter` uses a dedicated `AsyncUDPClient` per peer attempt (`len == 1`), so router reassignment still fails fast.
+  - Verified by deterministic regression tests in `tests/test_task_id_matching.py` (`test_connection_reset_with_multiple_pending_tasks_preserves_unrelated_futures`, `test_connection_reset_with_single_pending_task_fails_fast`, `test_transient_oserror_in_listener_preserves_pending_tasks`, `test_listener_continues_working_after_single_task_connection_reset`, `test_send_failure_cleans_up_only_failed_task_and_preserves_concurrent_future`, `test_close_fails_all_pending_futures_and_clears_state`).
 
 ### 3. Worker-Side Task Execution Registry & Duplicate Protection (`task_registry.py` & `udp_server.py`)
 Worker nodes maintain an active `TaskExecutionRegistry`:

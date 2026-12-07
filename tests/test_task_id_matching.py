@@ -641,6 +641,94 @@ class TestTaskIDDemuxIntegration(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(res.task_id, tid)
         self.assertEqual(len(self.client._pending_tasks), 0)
 
+    async def test_listener_continues_working_after_single_task_connection_reset(self):
+        """
+        After a single-task ConnectionResetError fails one request, _listen_loop()
+        must stay alive so subsequent tasks on the same AsyncUDPClient succeed.
+        """
+        from unittest.mock import patch
+
+        loop = asyncio.get_running_loop()
+        real_sock_recvfrom = loop.sock_recvfrom
+        injected = False
+
+        async def recv_reset_once(sock, bufsize):
+            nonlocal injected
+            if not injected:
+                injected = True
+                raise ConnectionResetError("Simulated transient ICMP port unreachable")
+            return await real_sock_recvfrom(sock, bufsize)
+
+        tid_failed = "tid_reset_then_recover_1"
+        tid_recovered = "tid_reset_then_recover_2"
+        self.client._pending_tasks[tid_failed] = loop.create_future()
+
+        with patch.object(loop, "sock_recvfrom", side_effect=recv_reset_once):
+            with self.assertRaises(ConnectionResetError):
+                await self.client.receive_task_result(task_id=tid_failed, timeout=2.0)
+
+            self.assertEqual(len(self.client._pending_tasks), 0)
+
+            await self.client.send_task(add_numbers, args=(7, 8), task_id=tid_recovered)
+            res = await self.client.receive_task_result(
+                task_id=tid_recovered, timeout=2.0, with_metadata=True
+            )
+
+        self.assertEqual(res.status, "ok")
+        self.assertEqual(res.value, 15)
+        self.assertEqual(res.task_id, tid_recovered)
+        self.assertEqual(len(self.client._pending_tasks), 0)
+
+    async def test_send_failure_cleans_up_only_failed_task_and_preserves_concurrent_future(self):
+        """
+        If sock_sendto fails for a new task while another task is pending,
+        only the failed task's Future is removed and the existing task completes.
+        """
+        from unittest.mock import patch
+
+        tid_existing = "tid_send_fail_existing"
+        tid_broken = "tid_send_fail_broken"
+
+        await self.client.send_task(slow_task, args=(0.12, "EXISTING_OK"), task_id=tid_existing)
+        existing_fut = self.client._pending_tasks[tid_existing]
+
+        loop = asyncio.get_running_loop()
+        with patch.object(loop, "sock_sendto", side_effect=OSError("Simulated send failure")):
+            with self.assertRaises(OSError):
+                await self.client.send_task(add_numbers, args=(1, 2), task_id=tid_broken)
+
+        self.assertNotIn(tid_broken, self.client._pending_tasks)
+        self.assertIs(self.client._pending_tasks.get(tid_existing), existing_fut)
+
+        res = await self.client.receive_task_result(
+            task_id=tid_existing, timeout=2.0, with_metadata=True
+        )
+        self.assertEqual(res.status, "ok")
+        self.assertEqual(res.value, "EXISTING_OK")
+        self.assertEqual(len(self.client._pending_tasks), 0)
+
+    async def test_close_fails_all_pending_futures_and_clears_state(self):
+        """
+        Calling close() while multiple tasks are pending must fail all unresolved
+        Futures with ConnectionResetError, cancel the listener, and clear _pending_tasks.
+        """
+        loop = asyncio.get_running_loop()
+        fut1 = loop.create_future()
+        fut2 = loop.create_future()
+        self.client._pending_tasks["tid_close_1"] = fut1
+        self.client._pending_tasks["tid_close_2"] = fut2
+        self.client._ensure_listener()
+
+        self.client.close()
+
+        self.assertTrue(fut1.done())
+        self.assertTrue(fut2.done())
+        self.assertIsInstance(fut1.exception(), ConnectionResetError)
+        self.assertIsInstance(fut2.exception(), ConnectionResetError)
+        self.assertEqual(len(self.client._pending_tasks), 0)
+        self.assertIsNone(self.client.sock)
+        self.assertFalse(self.client._is_open)
+
 
 if __name__ == "__main__":
     unittest.main()

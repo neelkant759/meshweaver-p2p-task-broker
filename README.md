@@ -141,6 +141,16 @@ When `fallback_to_local=True`, `schedule_task()` falls back to running the task 
 
 ---
 
+## UDP Client Resilience & Concurrency Safety
+
+`AsyncUDPClient` (`udp_client.py`) uses a single background `_listen_loop()` task to demultiplex responses by `task_id`:
+- **Duplicate Pending `task_id` Guard**: `send_task()` rejects concurrent reuse of an already-pending `task_id` with `ValueError` before modifying state or transmitting a datagram.
+- **Identity-Checked Cleanup**: `send_task()` error handlers and `receive_task_result()`'s `finally:` block only remove `_pending_tasks[task_id]` when the stored object is the exact `Future` owned by that request.
+- **Scoped `ConnectionResetError` Handling**: On an unconnected `SOCK_DGRAM` socket, `sock_recvfrom()` cannot attribute ICMP Port Unreachable errors to a specific `task_id`. `ConnectionResetError` fails fast only when `len(_pending_tasks) == 1` (preserving fast peer reassignment in `TaskRouter`), while preserving unrelated Futures when multiple tasks are pending and keeping `_listen_loop()` alive for subsequent requests.
+- **Known Limitation**: When multiple (`> 1`) tasks are concurrently pending on a single `AsyncUDPClient` instance, an unreachable task falls back to its per-request `timeout` (`TimeoutError`) rather than failing fast on `ConnectionResetError`.
+
+---
+
 ## Dependencies
 ```bash
 # Install dependencies
