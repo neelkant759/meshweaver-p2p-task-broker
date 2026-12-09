@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-bs-theme="dark">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -10,74 +10,125 @@
   />
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
-<body class="bg-light">
-  <nav class="navbar navbar-expand-lg navbar-dark bg-dark border-bottom border-secondary sticky-top">
-    <div class="container-fluid px-4">
-      <span class="navbar-brand fw-semibold">
-        <span class="badge bg-primary me-2">P2P</span>MeshWeaver Dashboard
-      </span>
-      <div class="d-flex align-items-center gap-3 text-light small">
-        <span id="coord-endpoint" class="text-secondary">Coordinator: --</span>
-        <div class="form-check form-switch mb-0">
-          <input class="form-check-input" type="checkbox" id="auto-refresh-toggle" checked />
-          <label class="form-check-label" for="auto-refresh-toggle">Auto-refresh (2s)</label>
+<body class="mw-body">
+  <nav class="navbar navbar-expand-md navbar-dark mw-navbar sticky-top">
+    <div class="container-fluid px-3 px-md-4">
+      <a class="navbar-brand fw-semibold d-flex align-items-center gap-2" href="/">
+        <span class="mw-brand-mark" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="5" r="2.5"></circle>
+            <circle cx="5" cy="18" r="2.5"></circle>
+            <circle cx="19" cy="18" r="2.5"></circle>
+            <line x1="10.8" y1="7.2" x2="6.2" y2="15.8"></line>
+            <line x1="13.2" y1="7.2" x2="17.8" y2="15.8"></line>
+            <line x1="7.5" y1="18" x2="16.5" y2="18"></line>
+          </svg>
+        </span>
+        <span class="d-flex flex-column lh-1">
+          <span class="mw-brand-title">MeshWeaver Dashboard</span>
+          <span class="mw-brand-subtitle">Zero-Dependency P2P Async Task Broker</span>
+        </span>
+      </a>
+      <button
+        class="navbar-toggler"
+        type="button"
+        data-bs-toggle="collapse"
+        data-bs-target="#navbarControls"
+        aria-controls="navbarControls"
+        aria-expanded="false"
+        aria-label="Toggle navigation"
+      >
+        <span class="navbar-toggler-icon"></span>
+      </button>
+      <div class="collapse navbar-collapse justify-content-end mt-2 mt-md-0" id="navbarControls">
+        <div class="d-flex flex-wrap align-items-center gap-3 small">
+          <span id="health-nav-badge" class="badge bg-secondary">Health: --</span>
+          <span id="coord-endpoint" class="mw-endpoint-pill font-monospace text-break">Coordinator: --</span>
+          <span id="last-updated-label" class="mw-muted-text font-monospace">Updated: --</span>
+          <div class="form-check form-switch mb-0">
+            <input class="form-check-input" type="checkbox" id="auto-refresh-toggle" checked />
+            <label class="form-check-label mw-label-text" for="auto-refresh-toggle">Auto-refresh (2s)</label>
+          </div>
+          <button type="button" class="btn btn-sm mw-btn-ghost d-inline-flex align-items-center gap-1" id="refresh-now-btn">
+            <span class="spinner-border spinner-border-sm d-none" id="refresh-spinner" role="status" aria-hidden="true"></span>
+            <span id="refresh-btn-label">Refresh</span>
+          </button>
         </div>
-        <button class="btn btn-sm btn-outline-light" id="refresh-now-btn">Refresh</button>
       </div>
     </div>
   </nav>
 
-  <main class="container-fluid px-4 py-4">
+  <main class="container-fluid px-3 px-md-4 py-3 py-md-4 mw-main">
     <!-- Global Alert Banner -->
     <div id="alert-banner" class="alert d-none mb-3" role="alert"></div>
 
+    <!-- System Health Banner -->
+    <section class="card mw-card mb-4 health-banner" id="health-card">
+      <div class="card-body py-2 px-3 d-flex flex-column flex-md-row align-items-md-center justify-content-between gap-2">
+        <div class="d-flex align-items-center gap-2">
+          <span id="health-dot" class="status-dot dot-muted"></span>
+          <strong class="small text-uppercase mw-section-kicker">System Health</strong>
+          <span id="health-state-label" class="badge bg-secondary">Checking...</span>
+        </div>
+        <div id="health-reasons" class="small mw-muted-text">Waiting for coordinator status...</div>
+      </div>
+    </section>
+
     <!-- Overview Cards -->
-    <section class="row g-3 mb-4">
-      <div class="col-6 col-md-4 col-xl">
-        <div class="card stat-card shadow-sm h-100">
+    <section class="row g-3 mb-4" aria-label="Cluster Overview">
+      <div class="col-6 col-sm-4 col-lg-3 col-xl">
+        <div class="card mw-card stat-card stat-accent-neutral h-100">
           <div class="card-body">
-            <div class="text-muted small text-uppercase">Total Nodes</div>
-            <div id="stat-total-nodes" class="fs-3 fw-bold">0</div>
+            <div class="stat-label">Total Nodes</div>
+            <div id="stat-total-nodes" class="stat-value fw-bold">0</div>
           </div>
         </div>
       </div>
-      <div class="col-6 col-md-4 col-xl">
-        <div class="card stat-card shadow-sm h-100 border-success-subtle">
+      <div class="col-6 col-sm-4 col-lg-3 col-xl">
+        <div class="card mw-card stat-card stat-accent-success h-100">
           <div class="card-body">
-            <div class="text-muted small text-uppercase">Active Nodes</div>
-            <div id="stat-active-nodes" class="fs-3 fw-bold text-success">0</div>
+            <div class="stat-label">Active Nodes</div>
+            <div id="stat-active-nodes" class="stat-value fw-bold mw-text-success">0</div>
           </div>
         </div>
       </div>
-      <div class="col-6 col-md-4 col-xl">
-        <div class="card stat-card shadow-sm h-100">
+      <div class="col-6 col-sm-4 col-lg-3 col-xl">
+        <div class="card mw-card stat-card stat-accent-info h-100">
           <div class="card-body">
-            <div class="text-muted small text-uppercase">Discovered Peers</div>
-            <div id="stat-dht-peers" class="fs-3 fw-bold text-primary">0</div>
+            <div class="stat-label">Discovered Peers</div>
+            <div id="stat-dht-peers" class="stat-value fw-bold mw-text-info">0</div>
           </div>
         </div>
       </div>
-      <div class="col-6 col-md-4 col-xl">
-        <div class="card stat-card shadow-sm h-100">
+      <div class="col-6 col-sm-4 col-lg-3 col-xl">
+        <div class="card mw-card stat-card stat-accent-neutral h-100">
           <div class="card-body">
-            <div class="text-muted small text-uppercase">Submitted Tasks</div>
-            <div id="stat-submitted-tasks" class="fs-3 fw-bold">0</div>
+            <div class="stat-label">Submitted Tasks</div>
+            <div id="stat-submitted-tasks" class="stat-value fw-bold">0</div>
           </div>
         </div>
       </div>
-      <div class="col-6 col-md-4 col-xl">
-        <div class="card stat-card shadow-sm h-100">
+      <div class="col-6 col-sm-4 col-lg-3 col-xl">
+        <div class="card mw-card stat-card stat-accent-success h-100">
           <div class="card-body">
-            <div class="text-muted small text-uppercase">Completed</div>
-            <div id="stat-completed-tasks" class="fs-3 fw-bold text-success">0</div>
+            <div class="stat-label">Completed</div>
+            <div id="stat-completed-tasks" class="stat-value fw-bold mw-text-success">0</div>
           </div>
         </div>
       </div>
-      <div class="col-6 col-md-4 col-xl">
-        <div class="card stat-card shadow-sm h-100">
+      <div class="col-6 col-sm-4 col-lg-3 col-xl">
+        <div class="card mw-card stat-card stat-accent-danger h-100">
           <div class="card-body">
-            <div class="text-muted small text-uppercase">Failed</div>
-            <div id="stat-failed-tasks" class="fs-3 fw-bold text-danger">0</div>
+            <div class="stat-label">Failed</div>
+            <div id="stat-failed-tasks" class="stat-value fw-bold mw-text-danger">0</div>
+          </div>
+        </div>
+      </div>
+      <div class="col-12 col-sm-4 col-lg-3 col-xl">
+        <div class="card mw-card stat-card stat-accent-info h-100">
+          <div class="card-body">
+            <div class="stat-label">Task Success %</div>
+            <div id="stat-success-rate" class="stat-value fw-bold mw-text-info">--</div>
           </div>
         </div>
       </div>
@@ -85,31 +136,34 @@
 
     <!-- Node Management + Resource Monitoring -->
     <section class="row g-4 mb-4">
-      <!-- Node Management & DHT Peers -->
-      <div class="col-lg-6">
-        <div class="card shadow-sm h-100">
-          <div class="card-header bg-white fw-semibold d-flex justify-content-between align-items-center">
+      <div class="col-12 col-xl-6">
+        <div class="card mw-card h-100">
+          <div class="card-header mw-card-header d-flex justify-content-between align-items-center">
             <span>Node Management &amp; DHT Network</span>
+            <span class="badge mw-badge-subtle">Kademlia DHT</span>
           </div>
           <div class="card-body">
-            <form id="start-node-form" class="row g-2 align-items-end mb-3">
-              <div class="col-sm-4">
+            <form id="start-node-form" class="row g-2 align-items-end mb-3 mw-form-panel p-2 rounded">
+              <div class="col-12 col-sm-4">
                 <label for="node-port-input" class="form-label small mb-1">UDP Port (0 = auto)</label>
-                <input type="number" class="form-control form-control-sm" id="node-port-input" value="0" min="0" max="65535" />
+                <input type="number" class="form-control form-control-sm mw-input" id="node-port-input" value="0" min="0" max="65535" />
               </div>
-              <div class="col-sm-5">
+              <div class="col-12 col-sm-5">
                 <label for="node-bootstrap-input" class="form-label small mb-1">Bootstrap (optional IP:PORT)</label>
-                <input type="text" class="form-control form-control-sm" id="node-bootstrap-input" placeholder="Defaults to coordinator" />
+                <input type="text" class="form-control form-control-sm mw-input" id="node-bootstrap-input" placeholder="Defaults to coordinator" />
               </div>
-              <div class="col-sm-3 d-grid">
-                <button type="submit" class="btn btn-sm btn-primary">Start Worker</button>
+              <div class="col-12 col-sm-3 d-grid">
+                <button type="submit" class="btn btn-sm btn-primary mw-btn d-inline-flex align-items-center justify-content-center gap-1" id="start-node-btn">
+                  <span class="spinner-border spinner-border-sm d-none" id="start-node-spinner" role="status" aria-hidden="true"></span>
+                  <span id="start-node-btn-label">Start Worker</span>
+                </button>
               </div>
             </form>
 
-            <h6 class="text-muted small text-uppercase mt-3">Managed Nodes</h6>
+            <h6 class="mw-subheading mt-3">Managed Nodes</h6>
             <div class="table-responsive mb-3">
-              <table class="table table-sm table-hover align-middle mb-0">
-                <thead class="table-light">
+              <table class="table table-sm table-hover align-middle mb-0 mw-table">
+                <thead>
                   <tr>
                     <th>Node ID</th>
                     <th>Endpoint</th>
@@ -123,15 +177,15 @@
               </table>
             </div>
 
-            <h6 class="text-muted small text-uppercase mt-3">Discovered DHT Peers (Routing Table)</h6>
+            <h6 class="mw-subheading mt-3">Discovered DHT Peers (Routing Table)</h6>
             <div class="table-responsive">
-              <table class="table table-sm table-hover align-middle mb-0">
-                <thead class="table-light">
+              <table class="table table-sm table-hover align-middle mb-0 mw-table">
+                <thead>
                   <tr>
                     <th>Peer Node ID</th>
                     <th>Endpoint</th>
-                    <th>CPU %</th>
-                    <th>Free RAM</th>
+                    <th>Freshness</th>
+                    <th>CPU / Free RAM</th>
                     <th>Last Seen</th>
                   </tr>
                 </thead>
@@ -143,20 +197,66 @@
       </div>
 
       <!-- Gossip Resource Monitoring (Chart.js) -->
-      <div class="col-lg-6">
-        <div class="card shadow-sm h-100">
-          <div class="card-header bg-white fw-semibold d-flex justify-content-between align-items-center">
-            <span>Gossip Resource Telemetry (CPU &amp; RAM)</span>
-            <span id="telemetry-summary" class="small text-muted">Waiting for telemetry...</span>
+      <div class="col-12 col-xl-6">
+        <div class="card mw-card h-100">
+          <div class="card-header mw-card-header d-flex flex-wrap justify-content-between align-items-center gap-2">
+            <div>
+              <span>Gossip Resource Telemetry (CPU &amp; RAM)</span>
+              <div id="telemetry-summary" class="small mw-muted-text font-monospace fw-normal mt-1">Waiting for telemetry...</div>
+            </div>
+            <div class="d-flex flex-wrap align-items-center gap-2">
+              <span id="telemetry-last-updated" class="badge mw-badge-subtle font-monospace">Last: --</span>
+              <div class="btn-group btn-group-sm" role="group" aria-label="Telemetry time range">
+                <button type="button" class="btn btn-outline-info active" data-telemetry-range="60" aria-pressed="true">1m</button>
+                <button type="button" class="btn btn-outline-info" data-telemetry-range="300" aria-pressed="false">5m</button>
+                <button type="button" class="btn btn-outline-info" data-telemetry-range="900" aria-pressed="false">15m</button>
+              </div>
+            </div>
           </div>
           <div class="card-body">
+            <!-- Prominent Current Metrics -->
+            <div class="row g-2 mb-3">
+              <div class="col-6 col-sm-3">
+                <div class="telemetry-metric-tile telemetry-local">
+                  <div class="telemetry-metric-label">Local CPU</div>
+                  <div id="metric-local-cpu" class="telemetry-metric-value mw-text-info">--</div>
+                  <div class="telemetry-metric-sub">Coordinator</div>
+                </div>
+              </div>
+              <div class="col-6 col-sm-3">
+                <div class="telemetry-metric-tile telemetry-local">
+                  <div class="telemetry-metric-label">Local RAM</div>
+                  <div id="metric-local-ram" class="telemetry-metric-value mw-text-success">--</div>
+                  <div id="metric-local-ram-detail" class="telemetry-metric-sub">-- / -- MB</div>
+                </div>
+              </div>
+              <div class="col-6 col-sm-3">
+                <div class="telemetry-metric-tile telemetry-remote">
+                  <div class="telemetry-metric-label">Peer Avg CPU</div>
+                  <div id="metric-peer-cpu" class="telemetry-metric-value mw-text-warning">--</div>
+                  <div id="metric-peer-count" class="telemetry-metric-sub">0 peers</div>
+                </div>
+              </div>
+              <div class="col-6 col-sm-3">
+                <div class="telemetry-metric-tile telemetry-remote">
+                  <div class="telemetry-metric-label">Peer Avg RAM</div>
+                  <div id="metric-peer-ram" class="telemetry-metric-value mw-text-purple">--</div>
+                  <div class="telemetry-metric-sub">Gossip avg</div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Stale Telemetry Warning & Insufficient History Notice -->
+            <div id="telemetry-stale-banner" class="alert alert-warning py-1 px-2 small d-none mb-2" role="status"></div>
+            <div id="telemetry-range-note" class="small mw-muted-text mb-2"></div>
+
             <div class="chart-container mb-3">
               <canvas id="cpu-ram-chart"></canvas>
             </div>
-            <h6 class="text-muted small text-uppercase">Remote Peer Gossip Snapshots</h6>
+            <h6 class="mw-subheading">Remote Peer Gossip Snapshots</h6>
             <div class="table-responsive">
-              <table class="table table-sm table-hover align-middle mb-0">
-                <thead class="table-light">
+              <table class="table table-sm table-hover align-middle mb-0 mw-table">
+                <thead>
                   <tr>
                     <th>Peer</th>
                     <th>Node ID</th>
@@ -173,39 +273,42 @@
       </div>
     </section>
 
-    <!-- Task Submission + Results & History -->
+    <!-- Task Submission + Task Monitoring -->
     <section class="row g-4 mb-4">
-      <div class="col-lg-4">
-        <div class="card shadow-sm h-100">
-          <div class="card-header bg-white fw-semibold">Submit Allowlisted Task</div>
+      <div class="col-12 col-lg-4">
+        <div class="card mw-card h-100">
+          <div class="card-header mw-card-header d-flex justify-content-between align-items-center">
+            <span>Submit Allowlisted Task</span>
+            <span class="badge mw-badge-subtle">TaskRouter</span>
+          </div>
           <div class="card-body">
             <form id="submit-task-form">
               <div class="mb-2">
                 <label for="task-select" class="form-label small mb-1">Task</label>
-                <select id="task-select" class="form-select form-select-sm"></select>
-                <div id="task-description" class="form-text small"></div>
+                <select id="task-select" class="form-select form-select-sm mw-input"></select>
+                <div id="task-description" class="form-text small mw-muted-text"></div>
               </div>
               <div class="mb-2">
                 <label for="task-params-input" class="form-label small mb-1">Parameters (JSON)</label>
-                <textarea id="task-params-input" class="form-control form-control-sm font-monospace" rows="4"></textarea>
+                <textarea id="task-params-input" class="form-control form-control-sm font-monospace mw-input" rows="4"></textarea>
               </div>
               <div class="row g-2 mb-2">
-                <div class="col-6">
+                <div class="col-12 col-sm-6">
                   <label for="task-retry-policy" class="form-label small mb-1">Remote Error Policy</label>
-                  <select id="task-retry-policy" class="form-select form-select-sm">
+                  <select id="task-retry-policy" class="form-select form-select-sm mw-input">
                     <option value="false" selected>False (Fast-Fail)</option>
                     <option value="retryable">"retryable" (Transient Only)</option>
                     <option value="true">True (Transient Only)</option>
                     <option value="all">"all" (Legacy All)</option>
                   </select>
                 </div>
-                <div class="col-3">
+                <div class="col-6 col-sm-3">
                   <label for="task-max-retries" class="form-label small mb-1">Max Retries</label>
-                  <input type="number" id="task-max-retries" class="form-control form-control-sm" value="1" min="0" max="10" />
+                  <input type="number" id="task-max-retries" class="form-control form-control-sm mw-input" value="1" min="0" max="10" />
                 </div>
-                <div class="col-3">
+                <div class="col-6 col-sm-3">
                   <label for="task-timeout" class="form-label small mb-1">Timeout (s)</label>
-                  <input type="number" id="task-timeout" class="form-control form-control-sm" value="5" min="0.5" max="30" step="0.5" />
+                  <input type="number" id="task-timeout" class="form-control form-control-sm mw-input" value="5" min="0.5" max="30" step="0.5" />
                 </div>
               </div>
               <div class="form-check mb-3">
@@ -215,24 +318,41 @@
                 </label>
               </div>
               <div class="d-grid">
-                <button type="submit" class="btn btn-primary btn-sm" id="submit-task-btn">Dispatch via TaskRouter</button>
+                <button type="submit" class="btn btn-primary btn-sm mw-btn d-inline-flex align-items-center justify-content-center gap-2" id="submit-task-btn">
+                  <span class="spinner-border spinner-border-sm d-none" id="submit-task-spinner" role="status" aria-hidden="true"></span>
+                  <span id="submit-task-btn-label">Dispatch via TaskRouter</span>
+                </button>
               </div>
             </form>
           </div>
         </div>
       </div>
 
-      <div class="col-lg-8">
-        <div class="card shadow-sm h-100">
-          <div class="card-header bg-white fw-semibold d-flex justify-content-between align-items-center">
-            <span>Task Execution Status &amp; History</span>
-            <span id="running-tasks-badge" class="badge bg-secondary">0 running</span>
+      <div class="col-12 col-lg-8">
+        <div class="card mw-card h-100">
+          <div class="card-header mw-card-header d-flex flex-wrap justify-content-between align-items-center gap-2">
+            <span>Task Execution Monitoring</span>
+            <div class="d-flex flex-wrap align-items-center gap-2">
+              <input
+                type="search"
+                id="task-search-input"
+                class="form-control form-control-sm task-search-box mw-input"
+                placeholder="Search ID, task, node, result..."
+                aria-label="Search tasks"
+              />
+              <div class="btn-group btn-group-sm" role="group" aria-label="Task status filter">
+                <button type="button" class="btn btn-outline-secondary active" data-task-filter="all">All</button>
+                <button type="button" class="btn btn-outline-success" data-task-filter="ok">Completed</button>
+                <button type="button" class="btn btn-outline-danger" data-task-filter="error">Failed</button>
+              </div>
+              <span id="running-tasks-badge" class="badge bg-secondary">0 running</span>
+            </div>
           </div>
           <div class="card-body">
-            <h6 class="text-muted small text-uppercase">Currently Running</h6>
+            <h6 class="mw-subheading">Currently Running</h6>
             <div class="table-responsive mb-3">
-              <table class="table table-sm align-middle mb-0">
-                <thead class="table-light">
+              <table class="table table-sm align-middle mb-0 mw-table">
+                <thead>
                   <tr>
                     <th>Task ID</th>
                     <th>Task</th>
@@ -244,36 +364,87 @@
               </table>
             </div>
 
-            <h6 class="text-muted small text-uppercase">Completed / Historical Tasks</h6>
-            <div class="table-responsive task-history-scroll">
-              <table class="table table-sm table-hover align-middle mb-0">
-                <thead class="table-light">
-                  <tr>
-                    <th>Task ID</th>
-                    <th>Task</th>
-                    <th>Status</th>
-                    <th>Executed By</th>
-                    <th>RTT / Retries</th>
-                    <th>Result / Error</th>
-                  </tr>
-                </thead>
-                <tbody id="task-history-tbody"></tbody>
-              </table>
+            <div class="row g-3">
+              <div class="col-12" id="completed-tasks-panel">
+                <h6 class="mw-subheading mw-text-success">Completed Tasks</h6>
+                <div class="table-responsive task-history-scroll">
+                  <table class="table table-sm table-hover align-middle mb-0 mw-table">
+                    <thead>
+                      <tr>
+                        <th>Task ID</th>
+                        <th>Task</th>
+                        <th>Executed By</th>
+                        <th>Time / Retries</th>
+                        <th>Result</th>
+                      </tr>
+                    </thead>
+                    <tbody id="completed-tasks-tbody"></tbody>
+                  </table>
+                </div>
+              </div>
+
+              <div class="col-12" id="failed-tasks-panel">
+                <h6 class="mw-subheading mw-text-danger">Failed Tasks</h6>
+                <div class="table-responsive task-history-scroll">
+                  <table class="table table-sm table-hover align-middle mb-0 mw-table">
+                    <thead>
+                      <tr>
+                        <th>Task ID</th>
+                        <th>Task</th>
+                        <th>Executed By</th>
+                        <th>Time / Retries</th>
+                        <th>Error</th>
+                      </tr>
+                    </thead>
+                    <tbody id="failed-tasks-tbody"></tbody>
+                  </table>
+                </div>
+              </div>
             </div>
           </div>
         </div>
       </div>
     </section>
 
+    <!-- Project Capabilities & Verification -->
+    <section class="card mw-card mb-4">
+      <div class="card-header mw-card-header d-flex flex-column flex-sm-row justify-content-between align-items-sm-center gap-1">
+        <span>Project Capabilities &amp; Verification Status</span>
+        <span class="small mw-muted-text">Status reflects implemented modules and existing test evidence</span>
+      </div>
+      <div class="card-body p-0">
+        <div class="table-responsive">
+          <table class="table table-sm table-hover align-middle mb-0 mw-table">
+            <thead>
+              <tr>
+                <th>Module / Capability</th>
+                <th>Implementation</th>
+                <th>Verification</th>
+                <th>Notes &amp; Evidence</th>
+              </tr>
+            </thead>
+            <tbody id="capabilities-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
     <!-- Execution Logs -->
-    <section class="card shadow-sm">
-      <div class="card-header bg-white fw-semibold">Execution &amp; Router Logs</div>
+    <section class="card mw-card">
+      <div class="card-header mw-card-header d-flex justify-content-between align-items-center">
+        <span>Execution &amp; Router Logs</span>
+        <span class="badge mw-badge-subtle font-monospace">stderr / events</span>
+      </div>
       <div class="card-body p-0">
         <div id="logs-container" class="logs-box font-monospace small p-3"></div>
       </div>
     </section>
   </main>
 
+  <!-- Toast Notification Container -->
+  <div class="toast-container position-fixed bottom-0 end-0 p-3" id="toast-container" aria-live="polite" aria-atomic="true"></div>
+
+  <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"></script>
   <script src="/static/app.js"></script>
 </body>

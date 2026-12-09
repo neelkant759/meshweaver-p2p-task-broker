@@ -66,23 +66,47 @@ class TestMeshWeaverDashboard(unittest.TestCase):
             with urlopen(req, timeout=10.0) as resp:
                 return resp.status, json.loads(resp.read().decode("utf-8"))
         except HTTPError as err:
-            return err.code, json.loads(err.read().decode("utf-8"))
+            try:
+                return err.code, json.loads(err.read().decode("utf-8"))
+            finally:
+                err.close()
 
     def test_static_assets_and_traversal_protection(self) -> None:
         status, html = self._get("/")
         self.assertEqual(status, 200)
         self.assertIn("MeshWeaver Dashboard", html)
+        for required_id in (
+            "stat-success-rate",
+            "health-state-label",
+            "capabilities-tbody",
+            "task-search-input",
+            "completed-tasks-tbody",
+            "failed-tasks-tbody",
+            "metric-local-cpu",
+            "metric-local-ram",
+            "telemetry-stale-banner",
+            "telemetry-range-note",
+            "telemetry-last-updated",
+            "data-telemetry-range=\"60\"",
+            "data-telemetry-range=\"300\"",
+            "data-telemetry-range=\"900\"",
+        ):
+            self.assertIn(required_id, html)
 
         status_js, js = self._get("/static/app.js")
         self.assertEqual(status_js, 200)
         self.assertIn("X-MeshWeaver-Dashboard", js)
+        self.assertIn("CAPABILITIES", js)
 
         status_css, css = self._get("/static/styles.css")
         self.assertEqual(status_css, 200)
         self.assertIn(".logs-box", css)
+        self.assertIn("@media (max-width: 991.98px)", css)
+        self.assertIn("@media (max-width: 575.98px)", css)
 
         with self.assertRaises(HTTPError) as ctx:
             self._get("/static/../../app.py")
+        ctx.exception.close()
         self.assertIn(ctx.exception.code, (403, 404))
 
     def test_overview_telemetry_and_catalog_endpoints(self) -> None:
@@ -91,6 +115,8 @@ class TestMeshWeaverDashboard(unittest.TestCase):
         ov = json.loads(ov_raw)
         self.assertEqual(ov["total_nodes"], 1)
         self.assertEqual(ov["active_nodes"], 1)
+        self.assertIsNone(ov["success_rate"])
+        self.assertEqual(ov["health"]["state"], "Warning")
         self.assertIsNotNone(ov["coordinator"])
 
         status_t, tel_raw = self._get("/api/telemetry")
@@ -99,6 +125,10 @@ class TestMeshWeaverDashboard(unittest.TestCase):
         self.assertIsNotNone(tel["local"])
         self.assertGreater(tel["local"]["ram_total_mb"], 0.0)
         self.assertGreaterEqual(tel["local"]["cpu_percent"], 0.0)
+        self.assertIn("updated_utc", tel)
+        self.assertIn("stale_threshold", tel)
+        self.assertGreaterEqual(len(tel["history"]), 1)
+        self.assertIn("ts", tel["history"][0])
 
         status_c, cat_raw = self._get("/api/tasks/catalog")
         self.assertEqual(status_c, 200)
@@ -120,10 +150,18 @@ class TestMeshWeaverDashboard(unittest.TestCase):
         self.assertNotIn("secret_key", node)
         self.assertNotIn("super-secret-value", json.dumps(data))
 
-        # Verify DHT discovery saw the worker
+        # Verify DHT discovery saw the worker with freshness metadata
         _, nodes_raw = self._get("/api/nodes")
         nodes_data = json.loads(nodes_raw)
         self.assertGreaterEqual(len(nodes_data["dht_peers"]), 1)
+        peer_entry = nodes_data["dht_peers"][0]
+        self.assertIn("last_seen_utc", peer_entry)
+        self.assertFalse(peer_entry["is_stale"])
+
+        # Overview health transitions to Healthy once a worker is active
+        _, ov_raw = self._get("/api/overview")
+        ov = json.loads(ov_raw)
+        self.assertEqual(ov["health"]["state"], "Healthy")
 
         # Port conflict returns 409 without crashing dashboard
         busy_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -198,6 +236,9 @@ class TestMeshWeaverDashboard(unittest.TestCase):
         ov = json.loads(ov_raw)
         self.assertEqual(ov["total_submitted_tasks"], 2)
         self.assertEqual(ov["completed_tasks"], 1)
+        self.assertEqual(ov["failed_tasks"], 1)
+        self.assertEqual(ov["success_rate"], 50.0)
+        self.assertEqual(ov["health"]["state"], "Warning")
         self.assertEqual(ov["failed_tasks"], 1)
 
         # 4. Reject unknown/arbitrary task names & invalid policy

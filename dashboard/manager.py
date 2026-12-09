@@ -253,7 +253,7 @@ class DashboardManager:
         self._running_tasks: Dict[str, Dict[str, Any]] = {}
         self._task_history: Deque[Dict[str, Any]] = deque(maxlen=200)
         self._logs: Deque[Dict[str, Any]] = deque(maxlen=300)
-        self._telemetry_history: Deque[Dict[str, Any]] = deque(maxlen=40)
+        self._telemetry_history: Deque[Dict[str, Any]] = deque(maxlen=450)
 
         self._total_submitted = 0
         self._total_completed = 0
@@ -343,6 +343,9 @@ class DashboardManager:
             )
         )
         await asyncio.sleep(0.08)
+        if server_task.done():
+            gossip_engine.stop()
+            raise ValueError(f"UDP port {chosen_port} failed to bind (port may already be in use).")
 
         coord = ManagedNode(
             node_id=dht_node.node_id.to_hex(),
@@ -454,6 +457,9 @@ class DashboardManager:
             )
         )
         await asyncio.sleep(0.08)
+        if server_task.done():
+            gossip_engine.stop()
+            raise ValueError(f"UDP port {chosen_port} failed to bind (port may already be in use).")
 
         node = ManagedNode(
             node_id=dht_node.node_id.to_hex(),
@@ -528,7 +534,11 @@ class DashboardManager:
         with self._state_lock:
             total_nodes = len(self._nodes)
             active_nodes = sum(1 for n in self._nodes.values() if n.status == "running")
+            active_workers = sum(
+                1 for n in self._nodes.values() if n.status == "running" and n.role == "worker"
+            )
             coord = self._coordinator
+            router = self._router
             discovered_peers = coord.dht_node.routing_table.total_peers() if coord else 0
             telemetry_peers = len(coord.gossip_engine.peer_telemetry) if coord else 0
             running_count = len(self._running_tasks)
@@ -536,15 +546,60 @@ class DashboardManager:
             total_completed = self._total_completed
             total_failed = self._total_failed
 
+        total_finished = total_completed + total_failed
+        success_rate: Optional[float] = (
+            round((total_completed / total_finished) * 100.0, 1) if total_finished > 0 else None
+        )
+
+        # Compute overall system health from real coordinator, worker, telemetry, and task states
+        stale_threshold = router.stale_threshold if router else 30.0
+        now_wall = time.time()
+        stale_peer_count = 0
+        if coord:
+            for rec in coord.gossip_engine.peer_telemetry.values():
+                if (now_wall - rec.last_updated) > stale_threshold:
+                    stale_peer_count += 1
+
+        health_state = "Healthy"
+        health_reasons: List[str] = []
+
+        if not coord or coord.status != "running":
+            health_state = "Critical"
+            health_reasons.append("Coordinator node is offline.")
+        else:
+            if active_workers == 0:
+                health_state = "Warning"
+                health_reasons.append("No active worker nodes running.")
+            if stale_peer_count > 0:
+                health_state = "Warning"
+                health_reasons.append(f"{stale_peer_count} peer(s) have stale telemetry (>{stale_threshold:.0f}s).")
+            if total_finished >= 3 and total_completed == 0:
+                health_state = "Critical"
+                health_reasons.append("All executed tasks have failed.")
+            elif total_finished >= 2 and (total_failed / total_finished) >= 0.5:
+                if health_state != "Critical":
+                    health_state = "Warning"
+                health_reasons.append(f"High task failure rate ({total_failed}/{total_finished} failed).")
+
+        if not health_reasons:
+            health_reasons.append("Coordinator online, active workers connected, and telemetry fresh.")
+
         return {
             "total_nodes": total_nodes,
             "active_nodes": active_nodes,
+            "active_workers": active_workers,
             "discovered_peers": discovered_peers,
             "telemetry_peers": telemetry_peers,
             "running_tasks": running_count,
             "total_submitted_tasks": total_submitted,
             "completed_tasks": total_completed,
             "failed_tasks": total_failed,
+            "success_rate": success_rate,
+            "health": {
+                "state": health_state,
+                "reasons": health_reasons,
+                "stale_peers": stale_peer_count,
+            },
             "coordinator": coord.to_summary() if coord else None,
         }
 
@@ -552,18 +607,25 @@ class DashboardManager:
         with self._state_lock:
             managed = [n.to_summary() for n in self._nodes.values()]
             coord = self._coordinator
+            router = self._router
 
+        stale_threshold = router.stale_threshold if router else 30.0
         dht_peers: List[Dict[str, Any]] = []
         if coord:
             now_wall = time.time()
             for p in coord.dht_node.routing_table.all_peers():
                 telem = coord.gossip_engine.peer_telemetry.get(p.node_id)
+                ref_ts = telem.last_updated if telem else p.last_seen
+                age_s = round(max(0.0, now_wall - ref_ts), 1)
+                last_seen_utc = datetime.fromtimestamp(ref_ts, tz=timezone.utc).strftime("%H:%M:%S UTC")
                 dht_peers.append(
                     {
                         "node_id": p.node_id,
                         "ip": p.ip,
                         "port": p.port,
-                        "last_seen_age_s": round(max(0.0, now_wall - p.last_seen), 1),
+                        "last_seen_age_s": age_s,
+                        "last_seen_utc": last_seen_utc,
+                        "is_stale": age_s > stale_threshold,
                         "cpu_percent": telem.metrics.cpu_percent if telem else None,
                         "ram_percent": telem.metrics.ram_percent if telem else None,
                         "ram_free_mb": telem.metrics.ram_free_mb if telem else None,
@@ -578,14 +640,23 @@ class DashboardManager:
     def get_telemetry(self) -> Dict[str, Any]:
         with self._state_lock:
             coord = self._coordinator
+            router = self._router
 
         if not coord:
-            return {"local": None, "peers": [], "history": []}
+            return {
+                "local": None,
+                "peers": [],
+                "history": [],
+                "stale_threshold": 30.0,
+                "updated_utc": datetime.now(timezone.utc).strftime("%H:%M:%S UTC"),
+            }
 
         local_metrics = coord.gossip_engine.monitor.get_metrics()
         now_wall = time.time()
+        stale_threshold = getattr(router, "stale_threshold", 30.0) if router else 30.0
         peers_list: List[Dict[str, Any]] = []
         for nid, rec in coord.gossip_engine.peer_telemetry.items():
+            age_s = round(max(0.0, now_wall - rec.last_updated), 1)
             peers_list.append(
                 {
                     "node_id": nid,
@@ -595,11 +666,13 @@ class DashboardManager:
                     "ram_used_mb": rec.metrics.ram_used_mb,
                     "ram_free_mb": rec.metrics.ram_free_mb,
                     "ram_total_mb": rec.metrics.ram_total_mb,
-                    "age_seconds": round(max(0.0, now_wall - rec.last_updated), 1),
+                    "age_seconds": age_s,
+                    "is_stale": age_s > stale_threshold,
                 }
             )
 
         sample = {
+            "ts": round(now_wall, 3),
             "time": datetime.now(timezone.utc).strftime("%H:%M:%S"),
             "local_cpu": local_metrics.cpu_percent,
             "local_ram": local_metrics.ram_percent,
@@ -622,6 +695,8 @@ class DashboardManager:
             "local": local_metrics.to_dict(),
             "peers": peers_list,
             "history": history,
+            "stale_threshold": stale_threshold,
+            "updated_utc": datetime.now(timezone.utc).strftime("%H:%M:%S UTC"),
         }
 
     def get_task_catalog(self) -> List[Dict[str, Any]]:
