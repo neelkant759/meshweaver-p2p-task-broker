@@ -97,6 +97,16 @@ class TaskExecutionResponse:
 
 
 DEFAULT_STALE_THRESHOLD: float = 30.0
+DEFAULT_FAILURE_THRESHOLD: int = 1
+DEFAULT_UNHEALTHY_COOLDOWN: float = 15.0
+
+
+@dataclass
+class _PeerHealthState:
+    """Tracks consecutive transport failures and quarantine window for a peer."""
+    consecutive_failures: int = 0
+    last_failed_at: float = 0.0
+    quarantined_until: float = 0.0
 
 
 class TaskRouter:
@@ -116,6 +126,8 @@ class TaskRouter:
         retry_on_remote_error: bool | str = False,
         secret_key: Optional[bytes | str] = None,
         enforce_signatures: bool = False,
+        failure_threshold: int = DEFAULT_FAILURE_THRESHOLD,
+        unhealthy_cooldown: float = DEFAULT_UNHEALTHY_COOLDOWN,
     ) -> None:
         """
         Initialize the TaskRouter.
@@ -132,8 +144,14 @@ class TaskRouter:
                                    'all': Legacy compatibility mode; retry all remote errors.
             secret_key: Optional HMAC-SHA256 secret key for signing dispatched tasks.
             enforce_signatures: Whether to enforce cryptographic signatures on responses.
+            failure_threshold: Consecutive transport/timeout failures before quarantining a peer.
+            unhealthy_cooldown: Seconds to quarantine an unresponsive peer (0.0 disables quarantine).
         """
         validate_retry_policy(retry_on_remote_error)
+        if failure_threshold < 1:
+            raise ValueError("failure_threshold must be >= 1.")
+        if unhealthy_cooldown < 0.0:
+            raise ValueError("unhealthy_cooldown must be >= 0.0.")
         self.gossip_engine: GossipEngine = gossip_engine
         self.stale_threshold: float = stale_threshold
         self.fallback_to_local: bool = fallback_to_local
@@ -142,6 +160,41 @@ class TaskRouter:
         self.retry_on_remote_error: bool | str = retry_on_remote_error
         self.secret_key: Optional[bytes | str] = secret_key
         self.enforce_signatures: bool = enforce_signatures
+        self.failure_threshold: int = failure_threshold
+        self.unhealthy_cooldown: float = unhealthy_cooldown
+        self._peer_failures: Dict[str, _PeerHealthState] = {}
+
+    def record_peer_success(self, node_id: str) -> None:
+        """Clear failure/quarantine state for a peer after a successful interaction."""
+        self._peer_failures.pop(str(node_id).strip().lower(), None)
+
+    def record_peer_failure(self, node_id: str, now: Optional[float] = None) -> None:
+        """Record a transport/timeout failure and quarantine the peer if threshold is reached."""
+        normalized_id = str(node_id).strip().lower()
+        current_time = now if now is not None else time.time()
+        state = self._peer_failures.get(normalized_id)
+        if state is None:
+            state = _PeerHealthState()
+            self._peer_failures[normalized_id] = state
+        state.consecutive_failures += 1
+        state.last_failed_at = current_time
+        if self.unhealthy_cooldown > 0.0 and state.consecutive_failures >= self.failure_threshold:
+            state.quarantined_until = current_time + self.unhealthy_cooldown
+
+    def get_unhealthy_peers(self, now: Optional[float] = None) -> List[str]:
+        """Return currently quarantined peer node IDs (accounting for gossip recovery and cooldown expiry)."""
+        current_time = now if now is not None else time.time()
+        unhealthy: List[str] = []
+        for nid, state in list(self._peer_failures.items()):
+            rec = self.gossip_engine.peer_telemetry.get(nid)
+            if rec is not None and rec.last_updated > state.last_failed_at:
+                self._peer_failures.pop(nid, None)
+                continue
+            if state.quarantined_until > current_time:
+                unhealthy.append(nid)
+            elif state.quarantined_until > 0.0 and current_time >= state.quarantined_until:
+                self._peer_failures.pop(nid, None)
+        return unhealthy
 
     def select_target_peer(
         self,
@@ -173,7 +226,7 @@ class TaskRouter:
             str(n).strip().lower() for n in (exclude_nodes or set())
         }
 
-        # Filter active and non-stale peers
+        # Filter active, non-stale, and non-quarantined peers
         candidates: List[Tuple[str, Peer, NodeResourceMetrics]] = []
         for node_id, rec in self.gossip_engine.peer_telemetry.items():
             normalized_id = str(node_id).strip().lower()
@@ -181,6 +234,15 @@ class TaskRouter:
                 continue
             if rec.last_updated < cutoff_time:
                 continue
+            health_state = self._peer_failures.get(normalized_id)
+            if health_state is not None:
+                if rec.last_updated > health_state.last_failed_at:
+                    # Newer gossip heartbeat proves peer is alive again; auto-recover
+                    self._peer_failures.pop(normalized_id, None)
+                elif health_state.quarantined_until > current_time:
+                    continue
+                elif health_state.quarantined_until > 0.0 and current_time >= health_state.quarantined_until:
+                    self._peer_failures.pop(normalized_id, None)
             candidates.append((normalized_id, rec.peer, rec.metrics))
 
         if not candidates:
@@ -396,6 +458,9 @@ class TaskRouter:
                 val = getattr(res, "value", res[1])
                 retryable = getattr(res, "retryable", False)
 
+                # Remote peer responded, so transport path is healthy
+                self.record_peer_success(peer.node_id)
+
                 if status == "error":
                     should_retry = False
                     if effective_retry_on_error == "all":
@@ -454,7 +519,8 @@ class TaskRouter:
             except (TimeoutError, ConnectionResetError, OSError, RuntimeError) as exc:
                 last_exception = exc
                 attempts += 1
-                # Mark failed peer as excluded to reassign to a DIFFERENT healthy peer
+                # Record transport/timeout failure for cross-task quarantine and exclude for this task
+                self.record_peer_failure(peer.node_id)
                 excluded.add(peer.node_id.strip().lower())
 
                 # Check if retry limit reached

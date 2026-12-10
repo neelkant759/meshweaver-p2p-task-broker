@@ -390,10 +390,11 @@ class GossipEngine:
         target_peers = random.sample(all_peers, min(self.fanout, len(all_peers)))
         metrics = self.monitor.get_metrics()
 
-        # Build list of known neighbors to share (up to 5 peers)
+        # Build list of known neighbors to share (up to 5 randomly sampled peers for even mesh convergence)
+        sampled_neighbors = random.sample(all_peers, min(5, len(all_peers)))
         neighbor_sample = [
             {"node_id": p.node_id, "ip": p.ip, "port": p.port}
-            for p in all_peers[:5]
+            for p in sampled_neighbors
         ]
 
         payload = pack_gossip_message(
@@ -493,6 +494,19 @@ class GossipEngine:
     def get_all_peer_telemetry(self) -> Dict[str, PeerTelemetry]:
         """Return all tracked peer telemetry records."""
         return dict(self.peer_telemetry)
+
+    def prune_stale_telemetry(self, max_age: float, now: Optional[float] = None) -> int:
+        """Remove peer telemetry records older than `max_age` seconds and return pruned count."""
+        if max_age < 0:
+            raise ValueError("max_age must be non-negative.")
+        current_time = now if now is not None else time.time()
+        cutoff = current_time - max_age
+        stale_ids = [
+            nid for nid, rec in self.peer_telemetry.items() if rec.last_updated < cutoff
+        ]
+        for nid in stale_ids:
+            self.peer_telemetry.pop(nid, None)
+        return len(stale_ids)
 
     def find_least_loaded_peer(self) -> Optional[Tuple[str, Peer, NodeResourceMetrics]]:
         """
