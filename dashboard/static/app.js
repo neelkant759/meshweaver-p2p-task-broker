@@ -2,6 +2,7 @@
   "use strict";
 
   const CSRF_HEADER = { "X-MeshWeaver-Dashboard": "1" };
+  const THEME_STORAGE_KEY = "mw-dashboard-theme";
   let catalogMap = {};
   let telemetryChart = null;
   let refreshTimer = null;
@@ -732,6 +733,58 @@
   document.getElementById("refresh-now-btn").addEventListener("click", () => refreshAll(true));
   document.getElementById("task-search-input").addEventListener("input", () => renderTasks(lastTasksSnapshot));
 
+  function updateChartTheme(theme) {
+    if (!telemetryChart) return;
+    const isLight = theme === "light";
+    const textColor = isLight ? "#334155" : "#cbd5e1";
+    const tickColor = isLight ? "#475569" : "#94a3b8";
+    const gridColor = isLight ? "rgba(15, 23, 42, 0.08)" : "rgba(148, 163, 184, 0.08)";
+    const yGridColor = isLight ? "rgba(15, 23, 42, 0.12)" : "rgba(148, 163, 184, 0.12)";
+
+    telemetryChart.options.plugins.legend.labels.color = textColor;
+    telemetryChart.options.plugins.tooltip.backgroundColor = isLight ? "#ffffff" : "#0f172a";
+    telemetryChart.options.plugins.tooltip.titleColor = isLight ? "#0f172a" : "#f1f5f9";
+    telemetryChart.options.plugins.tooltip.bodyColor = isLight ? "#334155" : "#cbd5e1";
+    telemetryChart.options.plugins.tooltip.borderColor = isLight ? "rgba(15, 23, 42, 0.2)" : "rgba(148, 163, 184, 0.28)";
+    telemetryChart.options.scales.x.ticks.color = tickColor;
+    telemetryChart.options.scales.x.title.color = tickColor;
+    telemetryChart.options.scales.x.grid.color = gridColor;
+    telemetryChart.options.scales.y.ticks.color = tickColor;
+    telemetryChart.options.scales.y.title.color = tickColor;
+    telemetryChart.options.scales.y.grid.color = yGridColor;
+    telemetryChart.update("none");
+  }
+
+  function applyTheme(theme) {
+    const normalized = theme === "light" ? "light" : "dark";
+    document.documentElement.setAttribute("data-bs-theme", normalized);
+
+    const btn = document.getElementById("theme-toggle-btn");
+    const icon = document.getElementById("theme-toggle-icon");
+    const label = document.getElementById("theme-toggle-label");
+    if (btn && icon && label) {
+      const isLight = normalized === "light";
+      btn.setAttribute("aria-pressed", String(isLight));
+      icon.textContent = isLight ? "☾" : "☀";
+      label.textContent = isLight ? "Dark" : "Light";
+    }
+
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, normalized);
+    } catch (_) {
+      // Ignore storage errors in restricted browser modes
+    }
+    updateChartTheme(normalized);
+  }
+
+  const themeToggleBtn = document.getElementById("theme-toggle-btn");
+  if (themeToggleBtn) {
+    themeToggleBtn.addEventListener("click", () => {
+      const current = document.documentElement.getAttribute("data-bs-theme") || "dark";
+      applyTheme(current === "light" ? "dark" : "light");
+    });
+  }
+
   document.querySelectorAll("[data-task-filter]").forEach((btn) => {
     btn.addEventListener("click", () => {
       currentTaskFilter = btn.getAttribute("data-task-filter") || "all";
@@ -863,9 +916,17 @@
   });
 
   (async () => {
+    let savedTheme = "dark";
+    try {
+      savedTheme = localStorage.getItem(THEME_STORAGE_KEY) || "dark";
+    } catch (_) {
+      savedTheme = "dark";
+    }
+    applyTheme(savedTheme);
     renderCapabilities();
     await loadCatalog();
     await refreshAll();
+    updateChartTheme(document.documentElement.getAttribute("data-bs-theme") || "dark");
     if (document.getElementById("auto-refresh-toggle").checked && !refreshTimer) {
       refreshTimer = setInterval(() => refreshAll(false), 2000);
     }

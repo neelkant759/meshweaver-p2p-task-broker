@@ -90,6 +90,7 @@ class TestMeshWeaverDashboard(unittest.TestCase):
             "data-telemetry-range=\"60\"",
             "data-telemetry-range=\"300\"",
             "data-telemetry-range=\"900\"",
+            "theme-toggle-btn",
         ):
             self.assertIn(required_id, html)
 
@@ -97,10 +98,12 @@ class TestMeshWeaverDashboard(unittest.TestCase):
         self.assertEqual(status_js, 200)
         self.assertIn("X-MeshWeaver-Dashboard", js)
         self.assertIn("CAPABILITIES", js)
+        self.assertIn("mw-dashboard-theme", js)
 
         status_css, css = self._get("/static/styles.css")
         self.assertEqual(status_css, 200)
         self.assertIn(".logs-box", css)
+        self.assertIn("[data-bs-theme=\"light\"]", css)
         self.assertIn("@media (max-width: 991.98px)", css)
         self.assertIn("@media (max-width: 575.98px)", css)
 
